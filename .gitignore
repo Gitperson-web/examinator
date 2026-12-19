@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+.claude/
+# Your own exam papers stay on this computer
+Class 3 and Talathi Bharti PYQ/

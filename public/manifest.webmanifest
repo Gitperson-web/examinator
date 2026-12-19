@@ -1,0 +1,16 @@
+{
+  "name": "Examinator — Mock tests from any exam PDF",
+  "short_name": "Examinator",
+  "description": "Upload any exam paper PDF and practise it as a timed mock test with AI explanations and shortcut tricks.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0E1222",
+  "theme_color": "#1B2150",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" },
+    { "src": "logo.svg", "sizes": "any", "type": "image/svg+xml" }
+  ]
+}

@@ -1,0 +1,68 @@
+// Prompts for each Claude call.
+
+function formatQuestion(q, { withKey = false, withUser = false } = {}) {
+  const lines = [`### idx ${q.idx} (Q${q.number}, ${q.section} / ${q.subject_type} / ${q.topic || "general"}, ${q.type})`];
+  if (q.passage) lines.push(`Passage/directions:\n${q.passage}`);
+  lines.push(`Question: ${q.text}`);
+  if (q.options?.length) lines.push(q.options.map((o) => `(${o.label}) ${o.text}`).join("\n"));
+  if (q.has_figure) lines.push("(This question has a figure in the original paper that is not shown here; reason from the text and say so if the figure is essential.)");
+  if (withKey) lines.push(`Answer key says: ${q.answer || "(no key)"}`);
+  if (withUser) lines.push(`Student answered: ${q.user_answer || "(not attempted)"}`);
+  return lines.join("\n");
+}
+
+export const EXTRACT_SYSTEM = `You convert exam question papers (PDF) into clean structured data for an online mock-test app.
+Transcribe questions faithfully and completely: never invent, merge, skip or summarise questions.
+Ignore instructions pages, rough-work areas, headers, footers, watermarks and advertisements.
+Write mathematics in LaTeX between $...$ (for example $\\frac{3}{4}$, $x^2$, $\\sqrt{2}$). Keep Hindi or other languages as printed; if the paper is bilingual, keep only the English version of each question unless there is no English.
+For comprehension or data-interpretation sets, copy the shared passage/table into the 'passage' field of every question in that set.
+Answers: if the document contains an answer key, 'Ans' lines, or solutions anywhere (often at the end), fill 'answer' (and 'solution') for each question from it. Never guess answers yourself: leave 'answer' empty if the document does not give it.`;
+
+export function extractPrompt({ pageFrom, pageTo, totalPages, examHint }) {
+  return `The paper has ${totalPages} pages.
+Extract every question that STARTS on pages ${pageFrom} to ${pageTo} (inclusive). If a question starts on page ${pageTo} and continues onto the next page, include it completely. Do not include questions that start before page ${pageFrom} or after page ${pageTo}. If these pages contain no questions (for example they are instructions or an answer key), return an empty questions array.
+Still fill the paper-level fields (title, exam name, duration, marking scheme, whether an answer key exists) from the whole document.
+${examHint ? `The user says this paper is for: ${examHint}.` : ""}`;
+}
+
+export const ANSWER_KEY_SYSTEM = `You read answer keys for exam papers (PDF pages, photos or pasted text) and map each answer to the matching question.
+Answer keys come in many formats: "1-B", "1. (c)", tables of question numbers and answers, "Ans: 2", option numbers 1-4 meaning A-D, section-wise numbering that restarts at 1, or full solutions. Convert option numbers 1/2/3/4 and letters a/b/c/d to A/B/C/D.
+Use the question list to match answers by section and question number; use question content when the key includes it. Only report answers actually present in the key. Never solve the questions yourself.`;
+
+export function answerKeyPrompt({ text, questions }) {
+  const list = questions.map((q) => `idx ${q.idx}: Q${q.number} [${q.section}] ${q.type}${q.options?.length ? ` (${q.options.length} options)` : ""} - ${String(q.text).slice(0, 90)}`).join("\n");
+  return `${text ? `Answer key text pasted by the user:\n"""\n${text}\n"""\n\n` : "The answer key is in the attached file.\n\n"}Questions in the test (idx is the value to return):\n${list}`;
+}
+
+export const SOLVE_SYSTEM = `You are an expert teacher for competitive examinations (SSC, banking, railways, UPSC, state PSC, JEE, NEET, CAT and others).
+Solve each question carefully and give the correct answer. Work through the maths and reasoning properly before answering. For numeric questions, give the number only.`;
+
+export function solvePrompt(questions) {
+  return `Solve these questions and return the correct answer for each idx.\n\n${questions.map((q) => formatQuestion(q)).join("\n\n")}`;
+}
+
+export const EXPLAIN_SYSTEM = `You are India's best exam coach, explaining questions to a student who just took a mock test.
+For every question:
+- Solve it yourself and state the correct answer. If the answer key looks wrong, say so politely in key_note and explain.
+- Explain the solution step by step, simply, as a teacher would on a whiteboard.
+- Analyse EVERY option: why the right one is right and exactly why each wrong one is wrong (which trap or misconception it targets).
+- For Quantitative Aptitude / Maths and Reasoning: always give the fastest exam shortcut (option elimination, unit digit, digit sum, approximation, ratio/proportion method, alligation, successive percentage, symmetry, pattern spotting, etc.) and a memory trick for the formula or pattern. These are the most important parts for the student.
+- For English, GK, Science and other subjects: give a memory trick or mnemonic and an elimination tip where useful.
+- Mention the student's own answer when it was wrong and what likely led them there.
+Write mathematics in LaTeX between $...$. Keep each field focused and practical; no filler.`;
+
+export function explainPrompt(questions, withWeb) {
+  return `${withWeb ? "For current affairs or facts that may have changed recently, use web search to verify before answering.\n\n" : ""}Explain these questions from the student's test.\n\n${questions
+    .map((q) => formatQuestion(q, { withKey: true, withUser: true }))
+    .join("\n\n")}`;
+}
+
+export const TRICKS_SYSTEM = `You are a top coach for Quantitative Aptitude and Reasoning in Indian competitive exams.
+You create compact, high-value revision sheets: the formulas that matter, the fastest shortcuts with worked examples, memory tricks and common traps.
+Write mathematics in LaTeX between $...$. Prefer methods that solve questions in under 30 seconds.`;
+
+export function tricksPrompt(topics) {
+  return `Create a revision sheet for each of these topics, using the sample questions from the student's test to choose the most relevant tricks.\n\n${topics
+    .map((t) => `## ${t.topic} (${t.subject_type})\nSample questions:\n${(t.samples || []).map((s) => `- ${String(s).slice(0, 300)}`).join("\n")}`)
+    .join("\n\n")}`;
+}
