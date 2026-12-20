@@ -1,4 +1,4 @@
-// Prompts for each Claude call.
+// Prompts for each AI call.
 
 function formatQuestion(q, { withKey = false, withUser = false } = {}) {
   const lines = [`### idx ${q.idx} (Q${q.number}, ${q.section} / ${q.subject_type} / ${q.topic || "general"}, ${q.type})`];
@@ -11,27 +11,39 @@ function formatQuestion(q, { withKey = false, withUser = false } = {}) {
   return lines.join("\n");
 }
 
-export const EXTRACT_SYSTEM = `You convert exam question papers (PDF) into clean structured data for an online mock-test app.
+export const EXTRACT_SYSTEM = `You convert exam question papers into clean structured data for an online mock-test app. You receive either text extracted from a PDF (layout may be lost: options can run together on one line, and page markers look like '--- Page 3 ---') or a photo of a page.
 Transcribe questions faithfully and completely: never invent, merge, skip or summarise questions.
 Ignore instructions pages, rough-work areas, headers, footers, watermarks and advertisements.
 Write mathematics in LaTeX between $...$ (for example $\\frac{3}{4}$, $x^2$, $\\sqrt{2}$). Keep Hindi or other languages as printed; if the paper is bilingual, keep only the English version of each question unless there is no English.
 For comprehension or data-interpretation sets, copy the shared passage/table into the 'passage' field of every question in that set.
 Answers: if the document contains an answer key, 'Ans' lines, or solutions anywhere (often at the end), fill 'answer' (and 'solution') for each question from it. Never guess answers yourself: leave 'answer' empty if the document does not give it.`;
 
-export function extractPrompt({ pageFrom, pageTo, totalPages, examHint }) {
-  return `The paper has ${totalPages} pages.
-Extract every question that STARTS on pages ${pageFrom} to ${pageTo} (inclusive). If a question starts on page ${pageTo} and continues onto the next page, include it completely. Do not include questions that start before page ${pageFrom} or after page ${pageTo}. If these pages contain no questions (for example they are instructions or an answer key), return an empty questions array.
-Still fill the paper-level fields (title, exam name, duration, marking scheme, whether an answer key exists) from the whole document.
+export function extractTextPrompt({ text, partLabel, totalPages, examHint }) {
+  return `This is ${partLabel} of a ${totalPages}-page paper.
+Extract every complete question in the text below. The text is cut into overlapping parts:
+- If the text starts in the middle of a question (its beginning is missing), skip that question.
+- If the last question is cut off (its options or text are incomplete at the very end), skip it: it appears in full in the next part.
+If the text has no questions (instructions or an answer key only), return an empty questions array, but still fill the paper-level fields and answers you can see.
+Use the page markers to fill 'page'. Fill the paper-level fields (title, exam name, duration, marking scheme, whether an answer key exists) from what you can see; use empty values or 0 when not shown.
+${examHint ? `The user says this paper is for: ${examHint}.\n` : ""}
+Text:
+"""
+${text}
+"""`;
+}
+
+export function extractImagePrompt({ page, totalPages, examHint }) {
+  return `This photo is page ${page} of a ${totalPages}-page paper. Extract every question on it (skip a question cut off at the bottom of the page). Set 'page' to ${page}. If the page has no questions, return an empty questions array.
 ${examHint ? `The user says this paper is for: ${examHint}.` : ""}`;
 }
 
-export const ANSWER_KEY_SYSTEM = `You read answer keys for exam papers (PDF pages, photos or pasted text) and map each answer to the matching question.
+export const ANSWER_KEY_SYSTEM = `You read answer keys for exam papers (text from PDF pages, photos or pasted text) and map each answer to the matching question.
 Answer keys come in many formats: "1-B", "1. (c)", tables of question numbers and answers, "Ans: 2", option numbers 1-4 meaning A-D, section-wise numbering that restarts at 1, or full solutions. Convert option numbers 1/2/3/4 and letters a/b/c/d to A/B/C/D.
 Use the question list to match answers by section and question number; use question content when the key includes it. Only report answers actually present in the key. Never solve the questions yourself.`;
 
-export function answerKeyPrompt({ text, questions }) {
+export function answerKeyPrompt({ text, questions, fromImage }) {
   const list = questions.map((q) => `idx ${q.idx}: Q${q.number} [${q.section}] ${q.type}${q.options?.length ? ` (${q.options.length} options)` : ""} - ${String(q.text).slice(0, 90)}`).join("\n");
-  return `${text ? `Answer key text pasted by the user:\n"""\n${text}\n"""\n\n` : "The answer key is in the attached file.\n\n"}Questions in the test (idx is the value to return):\n${list}`;
+  return `${text ? `Answer key text:\n"""\n${text}\n"""\n\n` : fromImage ? "The answer key is in the attached photo(s).\n\n" : ""}Questions in the test (idx is the value to return):\n${list}`;
 }
 
 export const SOLVE_SYSTEM = `You are an expert teacher for competitive examinations (SSC, banking, railways, UPSC, state PSC, JEE, NEET, CAT and others).
@@ -51,10 +63,8 @@ For every question:
 - Mention the student's own answer when it was wrong and what likely led them there.
 Write mathematics in LaTeX between $...$. Keep each field focused and practical; no filler.`;
 
-export function explainPrompt(questions, withWeb) {
-  return `${withWeb ? "For current affairs or facts that may have changed recently, use web search to verify before answering.\n\n" : ""}Explain these questions from the student's test.\n\n${questions
-    .map((q) => formatQuestion(q, { withKey: true, withUser: true }))
-    .join("\n\n")}`;
+export function explainPrompt(questions) {
+  return `Explain these questions from the student's test.\n\n${questions.map((q) => formatQuestion(q, { withKey: true, withUser: true })).join("\n\n")}`;
 }
 
 export const TRICKS_SYSTEM = `You are a top coach for Quantitative Aptitude and Reasoning in Indian competitive exams.

@@ -1,209 +1,117 @@
-// AI calls made straight from the browser with the user's own key (Claude or OpenAI).
-// Keys never leave the device except to the AI provider itself.
-import Anthropic from "@anthropic-ai/sdk";
-import OpenAI from "openai";
+// AI calls go to the Examinator relay (worker/), which holds the shared Groq key.
+// No key is needed or stored in the browser.
+import { RELAY_URL } from "../config.js";
 import * as S from "./schemas.js";
 import * as P from "./prompts.js";
 
-export const MODELS = { claude: "claude-opus-5-5", openai: "gpt-5.5" };
+export class AiError extends Error {}
 
-/** ctx = { provider: "auto"|"claude"|"openai", claudeKey, openaiKey } */
-export function pickProvider(ctx) {
-  if (ctx.provider === "claude" || ctx.provider === "openai") return ctx.provider;
-  if (ctx.claudeKey) return "claude";
-  if (ctx.openaiKey) return "openai";
-  return "claude";
-}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const clients = new Map();
-function claudeClient(ctx) {
-  if (!ctx.claudeKey) throw new NoKeyError("Claude");
-  const id = "c:" + ctx.claudeKey;
-  if (!clients.has(id)) clients.set(id, new Anthropic({ apiKey: ctx.claudeKey, dangerouslyAllowBrowser: true }));
-  return clients.get(id);
-}
-function openaiClient(ctx) {
-  if (!ctx.openaiKey) throw new NoKeyError("OpenAI");
-  const id = "o:" + ctx.openaiKey;
-  if (!clients.has(id)) clients.set(id, new OpenAI({ apiKey: ctx.openaiKey, dangerouslyAllowBrowser: true }));
-  return clients.get(id);
-}
-
-class NoKeyError extends Error {
-  constructor(name) {
-    super(`No ${name} API key. Open Settings and add your key.`);
-  }
-}
-
-function parseJson(texts) {
-  for (const c of [texts[texts.length - 1] || "", texts.join("")]) {
+function parseJson(text) {
+  const t = String(text || "").trim().replace(/^```(?:json)?\s*/i, "").replace(/```$/, "");
+  try {
+    return JSON.parse(t);
+  } catch {}
+  const a = t.indexOf("{");
+  const b = t.lastIndexOf("}");
+  if (a >= 0 && b > a) {
     try {
-      return JSON.parse(c);
+      return JSON.parse(t.slice(a, b + 1));
     } catch {}
   }
-  throw new Error("The AI returned data that could not be read. Please try again.");
+  throw new AiError("The AI returned data that could not be read. Please try again.");
 }
 
-// ---------- Claude ----------
-async function askClaude(ctx, { system, content, schema, effort = "medium", maxTokens = 64000, web, onProgress }) {
-  const client = claudeClient(ctx);
-  const messages = [{ role: "user", content }];
-  const base = {
-    model: MODELS.claude,
+/**
+ * One AI request. `user` is a string, or an array of {type:"text"} / {type:"image_url"} parts.
+ * onWait(seconds) is called while waiting out the free plan's per-minute limit.
+ */
+async function ask({ tier = "smart", system, user, schema, effort = "medium", maxTokens = 8000, onWait }) {
+  if (!RELAY_URL) throw new AiError("The AI is not connected yet. Please try again later.");
+  const body = JSON.stringify({
+    tier,
+    schema,
+    effort,
     max_tokens: maxTokens,
-    system,
-    thinking: { type: "adaptive" },
-    output_config: { effort, format: { type: "json_schema", schema } },
-    betas: ["server-side-fallback-2026-07-01"],
-    fallbacks: "default",
-  };
-  if (web) base.tools = [{ type: "web_search_20260318", name: "web_search", max_uses: 4 }];
-
-  let produced = 0;
-  for (let turn = 0; turn < 4; turn++) {
-    const stream = client.beta.messages.stream({ ...base, messages });
-    stream.on("text", (t) => {
-      produced += t.length;
-      onProgress?.(produced);
-    });
-    const msg = await stream.finalMessage();
-    if (msg.stop_reason === "pause_turn") {
-      messages.push({ role: "assistant", content: msg.content });
+    messages: [
+      { role: "system", content: system + "\nReply only with JSON that matches the requested schema." },
+      { role: "user", content: user },
+    ],
+  });
+  for (let attempt = 0; attempt < 6; attempt++) {
+    let res;
+    try {
+      res = await fetch(RELAY_URL + "/chat", { method: "POST", headers: { "content-type": "application/json" }, body });
+    } catch {
+      throw new AiError("Could not reach the AI. Check your internet connection.");
+    }
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      if (data.finish_reason === "length") throw new AiError("The AI's answer was too long. Try fewer questions at once.");
+      return parseJson(data.content);
+    }
+    if (res.status === 429) {
+      const wait = Number(data.retry_after || res.headers.get("retry-after") || 20);
+      if (wait > 120) {
+        const mins = Math.ceil(wait / 60);
+        throw new AiError(`The free AI limit for today is used up. Try again in about ${mins} minute${mins > 1 ? "s" : ""}.`);
+      }
+      for (let s = Math.ceil(wait); s > 0; s--) {
+        onWait?.(s);
+        await sleep(1000);
+      }
+      onWait?.(0);
       continue;
     }
-    if (msg.stop_reason === "refusal") throw new Error("The AI declined this request" + (msg.stop_details?.explanation ? `: ${msg.stop_details.explanation}` : "."));
-    if (msg.stop_reason === "max_tokens") throw new Error("The response was too long. Try a smaller page range or fewer questions at once.");
-    return parseJson(msg.content.filter((b) => b.type === "text").map((b) => b.text));
+    if (res.status === 502 && attempt < 2) continue;
+    throw new AiError(data.error || `The AI request failed (${res.status}).`);
   }
-  throw new Error("The AI did not finish. Please try again.");
-}
-
-// ---------- OpenAI ----------
-function toOpenAIContent(content) {
-  return content.map((b) => {
-    if (b.type === "text") return { type: "input_text", text: b.text };
-    if (b.type === "document") return { type: "input_file", filename: "paper.pdf", file_data: `data:application/pdf;base64,${b.source.data}` };
-    if (b.type === "image") return { type: "input_image", image_url: `data:${b.source.media_type};base64,${b.source.data}`, detail: "high" };
-    throw new Error("Unsupported content type: " + b.type);
-  });
-}
-
-async function askOpenAI(ctx, { system, content, schema, effort = "medium", maxTokens = 64000, web, onProgress }) {
-  const client = openaiClient(ctx);
-  const params = {
-    model: MODELS.openai,
-    instructions: system,
-    input: [{ role: "user", content: toOpenAIContent(content) }],
-    text: { format: { type: "json_schema", name: "examinator_result", schema, strict: true } },
-    max_output_tokens: maxTokens,
-    stream: true,
-  };
-  if (/^(gpt-5|o\d)/.test(MODELS.openai)) params.reasoning = { effort };
-  if (web) params.tools = [{ type: "web_search" }];
-
-  const stream = await client.responses.create(params);
-  let produced = 0;
-  let final = null;
-  for await (const ev of stream) {
-    if (ev.type === "response.output_text.delta") {
-      produced += ev.delta.length;
-      onProgress?.(produced);
-    } else if (ev.type === "response.completed" || ev.type === "response.incomplete" || ev.type === "response.failed") {
-      final = ev.response;
-    } else if (ev.type === "error") {
-      throw new Error("OpenAI error: " + (ev.message || "unknown"));
-    }
-  }
-  if (!final) throw new Error("The AI did not finish. Please try again.");
-  if (final.status === "failed") throw new Error("OpenAI error: " + (final.error?.message || "the request failed"));
-  if (final.status === "incomplete") {
-    if (final.incomplete_details?.reason === "max_output_tokens") throw new Error("The response was too long. Try a smaller page range or fewer questions at once.");
-    throw new Error("The AI stopped early (" + (final.incomplete_details?.reason || "unknown reason") + "). Please try again.");
-  }
-  const parts = final.output.filter((o) => o.type === "message").flatMap((o) => o.content || []);
-  const refusal = parts.find((p) => p.type === "refusal");
-  if (refusal) throw new Error("The AI declined this request: " + refusal.refusal);
-  return parseJson(parts.filter((p) => p.type === "output_text").map((p) => p.text));
-}
-
-async function ask(ctx, opts) {
-  const run = pickProvider(ctx) === "openai" ? askOpenAI : askClaude;
-  if (!opts.web) return run(ctx, opts);
-  try {
-    return await run(ctx, opts);
-  } catch (err) {
-    // Web search may not be enabled for this account: answer from the model's own knowledge.
-    const bad = err instanceof Anthropic.BadRequestError || err instanceof Anthropic.PermissionDeniedError || err instanceof OpenAI.BadRequestError || err instanceof OpenAI.PermissionDeniedError;
-    if (bad) return run(ctx, { ...opts, web: false });
-    throw err;
-  }
+  throw new AiError("The AI is busy right now. Please try again in a minute.");
 }
 
 export function friendlyError(err) {
-  if (err instanceof NoKeyError) return err.message;
-  if (err instanceof Anthropic.AuthenticationError) return "Claude API key is invalid. Open Settings and check your Claude key.";
-  if (err instanceof Anthropic.PermissionDeniedError) return "This Claude key can't use the model. " + err.message;
-  if (err instanceof Anthropic.RateLimitError) return "Rate limited by the Claude API. Wait a moment and try again.";
-  if (err instanceof Anthropic.BadRequestError) {
-    if (/credit balance/i.test(String(err.message))) return "Your Claude API account has no credits left. Add credits in the Claude Console (Billing).";
-    return "Claude API rejected the request: " + err.message;
-  }
-  if (err instanceof Anthropic.APIConnectionError) return "Could not reach the Claude API. Check your internet connection.";
-  if (err instanceof Anthropic.APIError) return "Claude API error: " + err.message;
-  if (err instanceof OpenAI.AuthenticationError) return "OpenAI API key is invalid. Open Settings and check your OpenAI key.";
-  if (err instanceof OpenAI.PermissionDeniedError) return "This OpenAI key can't use the model. " + err.message;
-  if (err instanceof OpenAI.RateLimitError) {
-    if (err.code === "insufficient_quota") return "Your OpenAI account has no credits left. Add credits at platform.openai.com (Billing).";
-    return "Rate limited by OpenAI. Wait a moment and try again.";
-  }
-  if (err instanceof OpenAI.BadRequestError) return "OpenAI rejected the request: " + err.message;
-  if (err instanceof OpenAI.APIConnectionError) return "Could not reach OpenAI. Check your internet connection.";
-  if (err instanceof OpenAI.APIError) return "OpenAI error: " + err.message;
   return err?.message || String(err);
 }
 
-function pdfBlock(base64, cache = true) {
-  const block = { type: "document", source: { type: "base64", media_type: "application/pdf", data: base64 } };
-  if (cache) block.cache_control = { type: "ephemeral" };
-  return block;
-}
-function fileBlock(base64, mediaType) {
-  if (mediaType === "application/pdf") return pdfBlock(base64, false);
-  return { type: "image", source: { type: "base64", media_type: mediaType, data: base64 } };
-}
-
-/** The AI tasks the app uses. Each: (ctx, body, onProgress) => parsed JSON. */
+/** The AI tasks the app uses. Each: (body, onWait) => parsed JSON. */
 export const tasks = {
-  extract(ctx, { pdfBase64, pageFrom, pageTo, totalPages, examHint }, onProgress) {
-    if (!pdfBase64) throw new Error("No PDF received.");
-    return ask(ctx, {
+  /** Questions from the text of some pages of a paper. */
+  extract({ text, partLabel, totalPages, examHint }, onWait) {
+    return ask({
+      tier: "fast",
       system: P.EXTRACT_SYSTEM,
-      content: [pdfBlock(pdfBase64), { type: "text", text: P.extractPrompt({ pageFrom, pageTo, totalPages, examHint }) }],
+      user: P.extractTextPrompt({ text, partLabel, totalPages, examHint }),
       schema: S.extractSchema,
       effort: "low",
-      onProgress,
+      maxTokens: 12000,
+      onWait,
     });
   },
-  "answer-key"(ctx, { fileBase64, mediaType, text, questions }, onProgress) {
-    const content = [];
-    if (fileBase64) content.push(fileBlock(fileBase64, mediaType));
-    content.push({ type: "text", text: P.answerKeyPrompt({ text, questions }) });
-    return ask(ctx, { system: P.ANSWER_KEY_SYSTEM, content, schema: S.answerKeySchema, effort: "low", maxTokens: 32000, onProgress });
+  /** Questions from a photo of one page (scanned papers). */
+  extractImage({ image, page, totalPages, examHint }, onWait) {
+    return ask({
+      tier: "vision",
+      system: P.EXTRACT_SYSTEM,
+      user: [{ type: "text", text: P.extractImagePrompt({ page, totalPages, examHint }) }, { type: "image_url", image_url: { url: image } }],
+      schema: S.extractSchema,
+      maxTokens: 12000,
+      onWait,
+    });
   },
-  solve(ctx, { questions }, onProgress) {
-    return ask(ctx, { system: P.SOLVE_SYSTEM, content: [{ type: "text", text: P.solvePrompt(questions) }], schema: S.solveSchema, effort: "high", onProgress });
+  "answer-key"({ text, images, questions }, onWait) {
+    const prompt = P.answerKeyPrompt({ text, questions, fromImage: Boolean(images?.length) });
+    if (images?.length)
+      return ask({ tier: "vision", system: P.ANSWER_KEY_SYSTEM, user: [{ type: "text", text: prompt }, ...images.map((url) => ({ type: "image_url", image_url: { url } }))], schema: S.answerKeySchema, onWait });
+    return ask({ tier: "fast", system: P.ANSWER_KEY_SYSTEM, user: prompt, schema: S.answerKeySchema, effort: "low", onWait });
   },
-  explain(ctx, { questions, useWeb }, onProgress) {
-    const web = Boolean(useWeb && questions.some((q) => ["gk", "science", "computer", "other"].includes(q.subject_type)));
-    return ask(ctx, { system: P.EXPLAIN_SYSTEM, content: [{ type: "text", text: P.explainPrompt(questions, web) }], schema: S.explainSchema, effort: "medium", web, onProgress });
+  solve({ questions }, onWait) {
+    return ask({ tier: "smart", system: P.SOLVE_SYSTEM, user: P.solvePrompt(questions), schema: S.solveSchema, effort: "high", maxTokens: 12000, onWait });
   },
-  tricks(ctx, { topics }, onProgress) {
-    return ask(ctx, { system: P.TRICKS_SYSTEM, content: [{ type: "text", text: P.tricksPrompt(topics) }], schema: S.tricksSchema, effort: "medium", onProgress });
+  explain({ questions }, onWait) {
+    return ask({ tier: "smart", system: P.EXPLAIN_SYSTEM, user: P.explainPrompt(questions), schema: S.explainSchema, effort: "medium", maxTokens: 12000, onWait });
+  },
+  tricks({ topics }, onWait) {
+    return ask({ tier: "smart", system: P.TRICKS_SYSTEM, user: P.tricksPrompt(topics), schema: S.tricksSchema, effort: "medium", maxTokens: 12000, onWait });
   },
 };
-
-/** Check a key with a free call. */
-export async function checkKey(provider, ctx) {
-  if (provider === "openai") await openaiClient(ctx).models.retrieve(MODELS.openai);
-  else await claudeClient(ctx).models.retrieve(MODELS.claude);
-}

@@ -1,7 +1,7 @@
 import { db, uid, deleteTest } from "./db.js";
-import { aiCall, pool, settings, getStatus, testKey } from "./api.js";
+import { aiCall, pool, aiAvailable } from "./api.js";
 import { PRESETS, presetById, guessPreset } from "./presets.js";
-import { loadPdf, renderPage, extractPageTexts, arrayBufferToBase64 } from "./pdf.js";
+import { loadPdf, renderPage, extractPageTexts, pageToDataUrl, imageFileToDataUrl, chunkPages } from "./pdf.js";
 import { parseQuestionsFromText, parseAnswerKeyText, subjectTypeFor } from "./localparser.js";
 import { $, $$, esc, rich, typeset, toast, modal, confirmBox, fmtTime, round2, scoreAttempt } from "./render.js";
 import { renderExam, leaveExamGuard } from "./exam.js";
@@ -10,10 +10,7 @@ import { icon } from "./icons.js";
 import { getTheme, setTheme, isDark } from "./theme.js";
 
 const view = $("#view");
-let serverStatus = { serverKeys: { claude: false, openai: false } };
-const hasClaude = () => serverStatus.serverKeys.claude || Boolean(settings.apiKey);
-const hasOpenAI = () => serverStatus.serverKeys.openai || Boolean(settings.openaiKey);
-export const aiReady = () => (settings.provider === "claude" ? hasClaude() : settings.provider === "openai" ? hasOpenAI() : hasClaude() || hasOpenAI());
+export const aiReady = aiAvailable;
 
 // ---------- Router ----------
 const routes = [
@@ -72,7 +69,7 @@ async function renderDashboard() {
     </div>
     <a class="btn light big" href="#/upload">${icon("plus")} Upload exam PDF</a>
   </section>
-  ${!aiReady() ? `<div class="banner warn">${icon("alert")}<span>AI features are off. Add a Claude or OpenAI key in <a href="#/settings">Settings</a> to read any PDF accurately, read answer keys, and get explanations and tricks.</span></div>` : ""}
+  ${!aiReady() ? `<div class="banner warn">${icon("alert")}<span>The AI is not connected right now. You can still use the basic offline reader and add answer keys as text.</span></div>` : ""}
   <section class="stats" aria-label="Summary">
     <div class="stat"><span class="stat-n">${tests.length}</span><span class="stat-l">Tests in series</span></div>
     <div class="stat"><span class="stat-n">${scored.length}</span><span class="stat-l">Tests taken</span></div>
@@ -152,10 +149,10 @@ async function renderUpload() {
       </label>
       <label>Reader
         <select id="parser">
-          <option value="ai" ${ai ? "selected" : ""}>AI reader — any layout, maths, tables, scans</option>
+          <option value="ai" ${ai ? "selected" : ""} ${ai ? "" : "disabled"}>AI reader — any layout, maths, tables, scans</option>
           <option value="local" ${ai ? "" : "selected"}>Basic offline reader — simple text PDFs</option>
         </select>
-        <span class="hint">The offline reader works without an API key.</span>
+        <span class="hint">The offline reader works without internet.</span>
       </label>
     </div>
 
@@ -171,8 +168,8 @@ async function renderUpload() {
       <div id="keyTextBox" class="sub-box hidden"><label>Paste the key<textarea id="keyText" rows="4" placeholder="1-B  2-C  3-A  4-D … or 1. (b) 2. (a) …"></textarea></label></div>
     </fieldset>
 
-    ${!ai ? `<div class="banner warn">${icon("alert")}<span>No AI key set, so the AI reader is off. <a href="#/settings">Add a Claude or OpenAI key in Settings</a>.</span></div>` : ""}
-    <div class="form-foot"><span class="muted small">Long papers are read in parts; a 100-question paper takes about a minute.</span><button class="btn primary big" id="go" disabled>Create test</button></div>
+    ${!ai ? `<div class="banner warn">${icon("alert")}<span>The AI is not connected right now, so only the basic offline reader is available.</span></div>` : ""}
+    <div class="form-foot"><span class="muted small">Long papers are read in parts; a 100-question paper can take a few minutes on the free AI.</span><button class="btn primary big" id="go" disabled>Create test</button></div>
     <div id="progress" class="progress-box hidden" role="status" aria-live="polite"></div>
   </div>
   </div>`;
@@ -204,7 +201,7 @@ async function renderUpload() {
 
   $("#go").onclick = async () => {
     const parser = $("#parser").value;
-    if (parser === "ai" && !aiReady()) return toast("Add a Claude or OpenAI key in Settings first.", "error");
+    if (parser === "ai" && !aiReady()) return toast("The AI is not connected right now. Use the basic offline reader.", "error");
     const keyMode = $('input[name="key"]:checked').value;
     const keyFile = $("#keyFile").files[0];
     const keyText = $("#keyText").value.trim();
@@ -234,8 +231,9 @@ async function renderUpload() {
   };
 }
 
-function progressHtml(label, chars, extra = "") {
-  return `<div class="spinner" aria-hidden="true"></div><div><strong>${esc(label)}</strong>${chars ? `<div class="muted small">AI has written ${Math.round(chars / 1000)}k characters…</div>` : ""}${extra}</div>`;
+/** wait = seconds left while waiting out the free AI's per-minute limit. */
+function progressHtml(label, wait, extra = "") {
+  return `<div class="spinner" aria-hidden="true"></div><div><strong>${esc(label)}</strong>${wait ? `<div class="muted small">The free AI is busy; continuing in ${wait}s…</div>` : ""}${extra}</div>`;
 }
 
 async function createTestFromPdf(file, { parser, presetChoice, log }) {
@@ -245,43 +243,58 @@ async function createTestFromPdf(file, { parser, presetChoice, log }) {
   const totalPages = doc.numPages;
   let questions = [];
   let meta = {};
+  let keyText = "";
 
   if (parser === "ai") {
-    const base64 = arrayBufferToBase64(buf);
-    if (base64.length > 30 * 1024 * 1024) throw new Error("This PDF is too large for the AI reader (max ≈ 22 MB). Try compressing it.");
-    const per = totalPages <= 10 ? totalPages : 6;
-    const chunks = [];
-    for (let p = 1; p <= totalPages; p += per) chunks.push([p, Math.min(totalPages, p + per - 1)]);
+    log(progressHtml("Reading text from the PDF…", 0));
+    const pages = await extractPageTexts(doc);
+    const textChars = pages.flat().join("").replace(/\s/g, "").length;
+    const scanned = textChars < totalPages * 80;
     const examHint = presetChoice !== "auto" ? presetById(presetChoice).name : "";
-    const chars = new Array(chunks.length).fill(0);
+    const jobs = scanned
+      ? Array.from({ length: totalPages }, (_, i) => ({ page: i + 1 }))
+      : chunkPages(pages).map((c, i, all) => ({ ...c, label: `part ${i + 1} of ${all.length} (pages ${c.from}-${c.to})` }));
+    if (scanned && totalPages > 40) throw new Error("This looks like a scanned paper with more than 40 pages. Split it into smaller PDFs for the free AI.");
+    const waits = new Array(jobs.length).fill(0);
     let done = 0;
     const update = () =>
-      log(progressHtml(`AI is reading the paper… (${done}/${chunks.length} parts done, ${totalPages} pages)`, chars.reduce((a, b) => a + b, 0),
-        `<div class="key-bar"><div style="width:${(done / chunks.length) * 100}%"></div></div>`));
+      log(progressHtml(`AI is reading the paper${scanned ? " (scanned pages)" : ""}… ${done}/${jobs.length} parts done`, Math.max(...waits),
+        `<div class="key-bar"><div style="width:${(done / jobs.length) * 100}%"></div></div>`));
     update();
-    const run = async ([from, to], i) => {
-      const r = await aiCall("/api/extract", { pdfBase64: base64, pageFrom: from, pageTo: to, totalPages, examHint }, (c) => {
-        chars[i] = c;
-        update();
-      });
+    const results = await pool(jobs, 2, async (job, i) => {
+      const onWait = (w) => ((waits[i] = w), update());
+      const r = scanned
+        ? await aiCall("/api/extractImage", { image: await pageToDataUrl(doc, job.page), page: job.page, totalPages, examHint }, onWait)
+        : await aiCall("/api/extract", { text: job.text, partLabel: job.label, totalPages, examHint }, onWait);
       done++;
       update();
       return r;
-    };
-    // First part alone (writes the prompt cache), the rest in parallel.
-    const first = await run(chunks[0], 0);
-    const rest = await pool(chunks.slice(1), 3, (c, i) => run(c, i + 1));
-    const results = [first, ...rest];
-    meta = results.find((r) => r.exam_name) || first;
+    });
+    meta = results.find((r) => r.exam_name) || results.find((r) => r.exam_title) || results[0];
     meta.answer_key_in_document = results.some((r) => r.answer_key_in_document);
-    const seen = new Set();
+    // Parts overlap, so the same question can come back twice: keep the fuller copy.
+    const norm = (t) => String(t || "").toLowerCase().replace(/[^a-z0-9\u0900-\u097f]+/g, "").slice(0, 40);
+    const byKey = new Map();
     for (const r of results)
-      for (const q of r.questions) {
-        const k = `${q.section}|${q.number}|${q.text.slice(0, 40)}`;
-        if (seen.has(k)) continue;
-        seen.add(k);
-        questions.push(q);
+      for (const q of r.questions || []) {
+        const k = `${q.number}|${norm(q.text)}`;
+        const prev = byKey.get(k);
+        const score = (x) => (x.options?.length || 0) * 1000 + String(x.text).length + (x.answer ? 500 : 0);
+        if (!prev) byKey.set(k, q);
+        else {
+          const keep = score(q) > score(prev) ? q : prev;
+          if (!keep.answer && (q.answer || prev.answer)) keep.answer = q.answer || prev.answer;
+          byKey.set(k, keep);
+        }
       }
+    questions = [...byKey.values()];
+    // Parts are read separately, so an answer key printed at the end can't reach the questions above it.
+    if (!scanned && questions.some((q) => !q.answer)) keyText = findKeyText(pages, meta.answer_key_in_document);
+    // Answers listed in a key at the end of the paper may come back as separate entries with no options; fold them in.
+    if (!scanned) {
+      const real = questions.filter((q) => q.type === "numeric" || q.options?.length);
+      if (real.length) questions = real;
+    }
   } else {
     log(progressHtml("Reading text from the PDF…", 0));
     const pages = await extractPageTexts(doc);
@@ -320,8 +333,27 @@ async function createTestFromPdf(file, { parser, presetChoice, log }) {
       keyFrom: q.answer ? "pdf" : "",
     })),
   };
+  if (keyText) {
+    log(progressHtml("Reading the answer key in the paper…", 0));
+    try {
+      await applyAnswerKeyText(test, keyText, (w) => log(progressHtml("Reading the answer key in the paper…", w)), "pdf");
+    } catch (err) {
+      console.warn("Answer key in the paper could not be read:", err);
+    }
+  }
   await db.put("pdfs", { id: test.pdfId, blob: new Blob([buf], { type: "application/pdf" }) });
   return test;
+}
+
+/** Text of the answer-key section of a paper: after an "Answer key" heading, else the last pages if the AI saw a key. */
+function findKeyText(pages, aiSawKey) {
+  const lines = pages.flatMap((pl) => pl);
+  let at = -1;
+  lines.forEach((l, i) => {
+    if (/^\s*(answer\s*key|answers|key\s*answers?|उत्तर\s*(सूची|तालिका|पत्रिका)|उत्तरे)\b/i.test(l)) at = i;
+  });
+  if (at >= 0) return lines.slice(at).join("\n").slice(0, 12000);
+  return aiSawKey ? pages.slice(-2).map((pl) => pl.join("\n")).join("\n").slice(0, 8000) : "";
 }
 
 function buildSectional(preset, sections) {
@@ -352,15 +384,28 @@ function applyAiAnswers(test, answers, source) {
 }
 
 export async function applyAnswerKeyFile(test, file, onProgress) {
-  if (!aiReady()) throw new Error("Reading an answer key file needs the AI. Add your API key in Settings, or paste the key as text.");
-  const buf = await file.arrayBuffer();
-  const res = await aiCall("/api/answer-key", { fileBase64: arrayBufferToBase64(buf), mediaType: file.type || "application/pdf", questions: test.questions.map(brief) }, onProgress);
+  const isPdf = file.type === "application/pdf" || /\.pdf$/i.test(file.name);
+  if (isPdf) {
+    const doc = await loadPdf(await file.arrayBuffer());
+    const text = (await extractPageTexts(doc)).map((p) => p.join("\n")).join("\n").trim();
+    if (text.replace(/\s/g, "").length > 40) return applyAnswerKeyText(test, text, onProgress, "uploaded");
+    if (!aiReady()) throw new Error("This answer key is a scanned PDF, which needs the AI. Paste the key as text instead.");
+    const images = [];
+    for (let p = 1; p <= Math.min(doc.numPages, 4); p++) images.push(await pageToDataUrl(doc, p, 1200));
+    return applyAnswerKeyImages(test, images, onProgress);
+  }
+  if (!aiReady()) throw new Error("Reading a photo of the answer key needs the AI. Paste the key as text instead.");
+  return applyAnswerKeyImages(test, [await imageFileToDataUrl(file)], onProgress);
+}
+
+async function applyAnswerKeyImages(test, images, onProgress) {
+  const res = await aiCall("/api/answer-key", { images, questions: test.questions.map(brief) }, onProgress);
   const n = applyAiAnswers(test, res.answers, "uploaded");
   toast(`Answer key applied to ${n} questions.${res.notes ? " " + res.notes : ""}`, n ? "success" : "error", 6000);
   return n;
 }
 
-export async function applyAnswerKeyText(test, text, onProgress) {
+export async function applyAnswerKeyText(test, text, onProgress, source = "manual") {
   // Try the offline parser first; use the AI when it can't map everything cleanly.
   const map = parseAnswerKeyText(text);
   const nums = test.questions.map((q) => q.number);
@@ -373,16 +418,16 @@ export async function applyAnswerKeyText(test, text, onProgress) {
       const a = unique ? map[q.number] : map[q.idx];
       if (a) {
         q.answer = a;
-        q.keyFrom = "manual";
+        q.keyFrom = source;
         n++;
       }
     });
-    if (n) test.keySource = "manual";
+    if (n) test.keySource = source;
     toast(`Answer key applied to ${n} questions.`, n ? "success" : "error");
     return n;
   }
-  const res = await aiCall("/api/answer-key", { text, questions: test.questions.map(brief) }, onProgress);
-  const n = applyAiAnswers(test, res.answers, "manual");
+  const res = await aiCall("/api/answer-key", { text: text.slice(0, 12000), questions: test.questions.map(brief) }, onProgress);
+  const n = applyAiAnswers(test, res.answers, source);
   toast(`Answer key applied to ${n} questions.${res.notes ? " " + res.notes : ""}`, n ? "success" : "error", 6000);
   return n;
 }
@@ -392,7 +437,7 @@ export async function solveWithAi(test, onProgress, onlyMissing = true) {
   const batches = [];
   for (let i = 0; i < todo.length; i += 10) batches.push(todo.slice(i, i + 10));
   let done = 0;
-  await pool(batches, 3, async (b) => {
+  await pool(batches, 2, async (b) => {
     const res = await aiCall("/api/solve", { questions: b.map((q) => ({ ...brief(q), subject_type: q.subject_type, topic: q.topic, passage: q.passage, has_figure: q.has_figure })) });
     for (const a of res.answers) {
       const q = test.questions.find((x) => x.idx === a.index);
@@ -599,7 +644,7 @@ async function renderSetup(id) {
     if (f) busy("Reading the answer key…", (p) => applyAnswerKeyFile(test, f, p));
   };
   $("#kText").onclick = () => {
-    const m = modal(`<h3>Paste answer key</h3><p class="muted small">Any format works: "1-B 2-C", "1. (a)", a copied table, or full solutions${aiReady() ? "" : " (simple formats only without an API key)"}.</p><textarea id="kt" rows="10"></textarea><div class="row end"><button class="btn primary" id="kOk">Apply</button></div>`);
+    const m = modal(`<h3>Paste answer key</h3><p class="muted small">Any format works: "1-B 2-C", "1. (a)", a copied table, or full solutions${aiReady() ? "" : " (simple formats only while the AI is offline)"}.</p><textarea id="kt" rows="10"></textarea><div class="row end"><button class="btn primary" id="kOk">Apply</button></div>`);
     $("#kOk", m.el).onclick = () => {
       const t = $("#kt", m.el).value.trim();
       m.close();
@@ -607,7 +652,7 @@ async function renderSetup(id) {
     };
   };
   $("#kAi").onclick = async () => {
-    if (!aiReady()) return toast("Add a Claude or OpenAI key in Settings first.", "error");
+    if (!aiReady()) return toast("The AI is not connected right now. Please try again later.", "error");
     const missing = test.questions.filter((q) => !q.answer).length;
     const onlyMissing = missing > 0;
     if (!(await confirmBox(onlyMissing ? `The AI will solve ${missing} question(s) that have no answer. AI answers are marked so you know they did not come from an official key.` : "Every question already has an answer. The AI will re-solve all of them and replace the current answers. Continue?", "Solve"))) return;
@@ -627,18 +672,10 @@ async function renderSetup(id) {
 }
 
 // ---------- Settings ----------
-function keyBlock(id, label, placeholder, value, onServer, where, model) {
-  return `<div>
-    <label for="key-${id}">${label}</label>
-    <p class="hint" style="margin:4px 0 8px">${onServer ? `<strong class="ok">Already set in the .env file</strong> — you only need this box to use a different key.` : `Get one at ${where}. Saved only on this device.`}${model ? ` Model: ${esc(model)}.` : ""}</p>
-    <span class="row"><input type="password" id="key-${id}" placeholder="${placeholder}" value="${esc(value)}" autocomplete="off" spellcheck="false" style="flex:1;min-width:0"><button class="btn" id="show-${id}" type="button">Show</button></span>
-    <div class="row wrap" style="margin-top:10px"><button class="btn primary" id="save-${id}">Save and test</button><button class="btn ghost" id="clear-${id}">Remove</button><span id="msg-${id}" role="status" aria-live="polite"></span></div>
-  </div>`;
-}
 async function renderSettings() {
   view.innerHTML = `
   <div class="narrow">
-  <div class="page-head"><div><h1>Settings</h1><p class="muted">Connect the AI and manage your saved tests.</p></div></div>
+  <div class="page-head"><div><h1>Settings</h1><p class="muted">Appearance and your saved tests.</p></div></div>
   <section class="card">
     <h2>Appearance</h2>
     <div class="row wrap between">
@@ -651,25 +688,6 @@ async function renderSettings() {
     </div>
   </section>
   <section class="card">
-    <h2>AI provider</h2>
-    <p class="muted">The AI reads PDFs and answer keys, solves questions and writes explanations, shortcuts and tricks. Use a Claude key, an OpenAI key, or both.</p>
-    <div class="row wrap between" style="margin-bottom:18px">
-      <span><strong>Use</strong><br><span class="muted small">Auto uses Claude when it has a key, otherwise OpenAI.</span></span>
-      <div class="seg" role="group" aria-label="AI provider">
-        <button type="button" data-prov="auto">Auto</button>
-        <button type="button" data-prov="claude">Claude</button>
-        <button type="button" data-prov="openai">OpenAI</button>
-      </div>
-    </div>
-    ${keyBlock("claude", "Claude (Anthropic) API key", "sk-ant-…", settings.apiKey, serverStatus.serverKeys.claude, "console.anthropic.com → API keys", serverStatus.claudeModel)}
-    <div style="height:18px"></div>
-    ${keyBlock("openai", "OpenAI API key", "sk-…", settings.openaiKey, serverStatus.serverKeys.openai, "platform.openai.com → API keys", serverStatus.openaiModel)}
-  </section>
-  <section class="card">
-    <h2>Explanations</h2>
-    <label class="toggle"><input type="checkbox" id="web" ${settings.useWeb ? "checked" : ""}><span class="track"></span><span><strong>Check GK answers with web search</strong><span class="hint">For General Knowledge and Current Affairs. Slower, but more up to date.</span></span></label>
-  </section>
-  <section class="card">
     <h2>Your data</h2>
     <p class="muted small">Tests, attempts and PDFs are saved in this browser. Export a backup to move them to another device.</p>
     <div class="row wrap"><button class="btn" id="exp">Export backup</button><label class="btn" style="flex-direction:row">Import backup<input type="file" id="imp" accept="application/json" class="hidden"></label></div>
@@ -678,32 +696,6 @@ async function renderSettings() {
   const markTheme = () => $$("[data-theme-opt]").forEach((b) => b.setAttribute("aria-pressed", b.dataset.themeOpt === getTheme()));
   $$("[data-theme-opt]").forEach((b) => (b.onclick = () => (setTheme(b.dataset.themeOpt), markTheme())));
   markTheme();
-  const markProv = () => $$("[data-prov]").forEach((b) => b.setAttribute("aria-pressed", b.dataset.prov === settings.provider));
-  $$("[data-prov]").forEach((b) => (b.onclick = () => (settings.provider = b.dataset.prov, markProv())));
-  markProv();
-  for (const prov of ["claude", "openai"]) {
-    const input = $(`#key-${prov}`);
-    const msg = $(`#msg-${prov}`);
-    $(`#show-${prov}`).onclick = () => (input.type = input.type === "password" ? "text" : "password");
-    $(`#save-${prov}`).onclick = async () => {
-      const v = input.value.trim();
-      if (prov === "claude" && v && !v.startsWith("sk-ant-")) return (msg.innerHTML = `<span class="warn-text">Claude keys start with sk-ant-. If this is an OpenAI key, paste it in the OpenAI box below.</span>`);
-      if (prov === "openai" && v.startsWith("sk-ant-")) return (msg.innerHTML = `<span class="warn-text">That's a Claude key. Paste it in the Claude box above.</span>`);
-      if (prov === "claude") settings.apiKey = v;
-      else settings.openaiKey = v;
-      if (!v && !serverStatus.serverKeys[prov]) return (msg.textContent = "Removed.");
-      msg.innerHTML = `<span class="muted">Testing…</span>`;
-      const r = await testKey(prov);
-      msg.innerHTML = r.ok ? `<span class="ok">${icon("check", 16)} Key works</span>` : `<span class="warn-text">${esc(r.message)}</span>`;
-    };
-    $(`#clear-${prov}`).onclick = () => {
-      if (prov === "claude") settings.apiKey = "";
-      else settings.openaiKey = "";
-      input.value = "";
-      msg.textContent = serverStatus.serverKeys[prov] ? "Removed. The key in .env is still used." : "Removed.";
-    };
-  }
-  $("#web").onchange = () => (settings.useWeb = $("#web").checked);
   $("#exp").onclick = async () => {
     const tests = await db.all("tests");
     const attempts = await db.all("attempts");
@@ -726,7 +718,4 @@ async function renderSettings() {
 }
 
 // ---------- Boot ----------
-getStatus()
-  .then((s) => (serverStatus = s))
-  .catch(() => {})
-  .finally(route);
+route();

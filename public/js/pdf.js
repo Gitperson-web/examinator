@@ -39,6 +39,64 @@ export async function extractPageTexts(doc) {
   return pages;
 }
 
+/** A page as a JPEG data URL, for the AI to read scanned papers. */
+export async function pageToDataUrl(doc, pageNumber, maxWidth = 1400) {
+  const page = await doc.getPage(pageNumber);
+  const base = page.getViewport({ scale: 1 });
+  const viewport = page.getViewport({ scale: Math.min(3, maxWidth / base.width) });
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.round(viewport.width);
+  canvas.height = Math.round(viewport.height);
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  await page.render({ canvasContext: ctx, viewport }).promise;
+  return canvas.toDataURL("image/jpeg", 0.82);
+}
+
+/** A photo file scaled down to a JPEG data URL. */
+export async function imageFileToDataUrl(file, maxSide = 1600) {
+  const bmp = await createImageBitmap(file);
+  const scale = Math.min(1, maxSide / Math.max(bmp.width, bmp.height));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.round(bmp.width * scale);
+  canvas.height = Math.round(bmp.height * scale);
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
+  return canvas.toDataURL("image/jpeg", 0.85);
+}
+
+/** Rough token count, so each AI request fits the free plan's per-minute limit. */
+export function estimateTokens(s) {
+  let latin = 0;
+  let other = 0;
+  for (const ch of s) ch.charCodeAt(0) < 0x0250 ? latin++ : other++;
+  return Math.ceil(latin / 3.6 + other / 1.1);
+}
+
+/** Cut page texts into overlapping parts of at most `budget` tokens. Returns [{text, from, to}]. */
+export function chunkPages(pages, budget = 2200, overlapLines = 14) {
+  const lines = [];
+  pages.forEach((pl, i) => {
+    lines.push({ s: `--- Page ${i + 1} ---`, page: i + 1 });
+    pl.forEach((s) => lines.push({ s, page: i + 1 }));
+  });
+  const chunks = [];
+  let start = 0;
+  while (start < lines.length) {
+    let end = start;
+    let tokens = 0;
+    while (end < lines.length && (end === start || tokens + estimateTokens(lines[end].s) <= budget)) tokens += estimateTokens(lines[end++].s) + 1;
+    const lead = lines[start].s.startsWith("--- Page") ? "" : `--- Page ${lines[start].page} (continued) ---\n`;
+    chunks.push({ text: lead + lines.slice(start, end).map((l) => l.s).join("\n"), from: lines[start].page, to: lines[end - 1].page });
+    if (end >= lines.length) break;
+    start = Math.max(start + 1, end - overlapLines);
+  }
+  return chunks;
+}
+
 export function arrayBufferToBase64(buf) {
   const bytes = new Uint8Array(buf);
   let bin = "";

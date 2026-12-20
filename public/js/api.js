@@ -1,39 +1,15 @@
-// AI calls run in the browser with the user's own key (see ai/client.js).
-import { tasks, checkKey, friendlyError, MODELS } from "./ai/client.js";
+// AI calls go through the Examinator relay, which holds the shared key (see ai/client.js).
+import { tasks, friendlyError } from "./ai/client.js";
+import { RELAY_URL } from "./config.js";
 
-export const settings = {
-  get apiKey() { return localStorage.getItem("examinator.apiKey") || ""; },
-  set apiKey(v) { v ? localStorage.setItem("examinator.apiKey", v) : localStorage.removeItem("examinator.apiKey"); },
-  get openaiKey() { return localStorage.getItem("examinator.openaiKey") || ""; },
-  set openaiKey(v) { v ? localStorage.setItem("examinator.openaiKey", v) : localStorage.removeItem("examinator.openaiKey"); },
-  get provider() { return localStorage.getItem("examinator.provider") || "auto"; },
-  set provider(v) { localStorage.setItem("examinator.provider", v); },
-  get useWeb() { return localStorage.getItem("examinator.useWeb") !== "0"; },
-  set useWeb(v) { localStorage.setItem("examinator.useWeb", v ? "1" : "0"); },
-};
+export const aiAvailable = () => Boolean(RELAY_URL);
 
-const ctx = () => ({ provider: settings.provider, claudeKey: settings.apiKey, openaiKey: settings.openaiKey });
-
-/** Keys live only on this device, so there is no server-side key. */
-export async function getStatus() {
-  return { claudeModel: MODELS.claude, openaiModel: MODELS.openai, serverKeys: { claude: false, openai: false } };
-}
-
-export async function testKey(provider) {
-  try {
-    await checkKey(provider, ctx());
-    return { ok: true };
-  } catch (err) {
-    return { ok: false, message: friendlyError(err) };
-  }
-}
-
-/** Run an AI task by its old endpoint name ("/api/extract" …); onProgress(chars) while the AI writes. */
-export async function aiCall(path, body, onProgress) {
+/** Run an AI task by its endpoint name ("/api/extract" …); onWait(seconds) while waiting out the free limit. */
+export async function aiCall(path, body, onWait) {
   const task = tasks[path.replace(/^\/api\//, "")];
   if (!task) throw new Error("Unknown AI task: " + path);
   try {
-    return await task(ctx(), body, onProgress);
+    return await task(body, onWait);
   } catch (err) {
     throw new Error(friendlyError(err));
   }

@@ -1,6 +1,6 @@
 // Results & review: score analysis, per-question review, AI explanations and shortcut sheets.
 import { db } from "./db.js";
-import { aiCall, pool, settings } from "./api.js";
+import { aiCall, pool } from "./api.js";
 import { $, $$, esc, rich, typeset, toast, modal, fmtTime, round2, judge, scoreAttempt } from "./render.js";
 import { aiReady, showPage } from "./app.js";
 import { icon } from "./icons.js";
@@ -137,12 +137,12 @@ export async function renderResults(view, attemptId) {
   const bindCards = () => {
     $$("[data-explain]", review).forEach((b) =>
       (b.onclick = async () => {
-        if (!aiReady()) return toast("Add a Claude or OpenAI key in Settings to get AI explanations.", "error");
+        if (!aiReady()) return toast("The AI is not connected right now. Please try again later.", "error");
         const q = test.questions.find((x) => x.id === b.dataset.explain);
         b.disabled = true;
         b.innerHTML = `<span class="spinner sm" aria-hidden="true"></span> Explaining…`;
         try {
-          await explain(test, attempt, [q]);
+          await explain(test, attempt, [q], (w) => (b.innerHTML = `<span class="spinner sm" aria-hidden="true"></span> ${w ? `AI busy, ${w}s…` : "Explaining…"}`));
           await saveTest();
           redrawCard(q);
         } catch (err) {
@@ -195,7 +195,7 @@ export async function renderResults(view, attemptId) {
   );
 
   $("#explainAll").onclick = async () => {
-    if (!aiReady()) return toast("Add a Claude or OpenAI key in Settings to get AI explanations.", "error");
+    if (!aiReady()) return toast("The AI is not connected right now. Please try again later.", "error");
     const todo = test.questions.filter((q) => !q.ai && ["wrong", "skipped"].includes(judge(q, attempt.responses[q.id]?.answer)));
     if (!todo.length) return toast("All wrong and skipped questions are already explained.", "info");
     const prog = $("#bulkProg");
@@ -203,12 +203,13 @@ export async function renderResults(view, attemptId) {
     const batches = [];
     for (let i = 0; i < todo.length; i += 4) batches.push(todo.slice(i, i + 4));
     let done = 0;
-    const show = () => (prog.innerHTML = `<div class="spinner" aria-hidden="true"></div><div><strong>Explaining ${done}/${todo.length} questions…</strong><div class="key-bar"><div style="width:${(done / todo.length) * 100}%"></div></div></div>`);
+    let wait = 0;
+    const show = () => (prog.innerHTML = `<div class="spinner" aria-hidden="true"></div><div><strong>Explaining ${done}/${todo.length} questions…</strong>${wait ? `<div class="muted small">The free AI is busy; continuing in ${wait}s…</div>` : ""}<div class="key-bar"><div style="width:${(done / todo.length) * 100}%"></div></div></div>`);
     show();
     $("#explainAll").disabled = true;
     try {
-      await pool(batches, 3, async (b) => {
-        await explain(test, attempt, b);
+      await pool(batches, 2, async (b) => {
+        await explain(test, attempt, b, (w) => (wait = w, show()));
         await saveTest();
         done += b.length;
         show();
@@ -225,13 +226,13 @@ export async function renderResults(view, attemptId) {
   drawReview();
 }
 
-async function explain(test, attempt, questions) {
+async function explain(test, attempt, questions, onWait) {
   const payload = questions.map((q) => ({
     idx: q.idx, number: q.number, section: q.section, subject_type: q.subject_type, topic: q.topic, type: q.type,
     passage: q.passage, text: q.text, options: q.options, answer: q.answer, has_figure: q.has_figure,
     user_answer: attempt.responses[q.id]?.answer || "",
   }));
-  const res = await aiCall("/api/explain", { questions: payload, useWeb: settings.useWeb });
+  const res = await aiCall("/api/explain", { questions: payload }, onWait);
   for (const e of res.explanations) {
     const q = test.questions.find((x) => x.idx === e.index);
     if (q) q.ai = { ...e, at: Date.now() };
@@ -312,7 +313,7 @@ async function openTricks(test, attempt, saveTest) {
   };
   const generate = async () => {
     if (!mathQs.length) return (body.innerHTML = `<p class="muted">This test has no Maths or Reasoning questions.</p>`);
-    if (!aiReady()) return (body.innerHTML = `<p class="banner warn">Add a Claude or OpenAI key in Settings to generate shortcut sheets.</p>`);
+    if (!aiReady()) return (body.innerHTML = `<p class="banner warn">The AI is not connected right now. Please try again later.</p>`);
     // Topics, weakest first, at most 8.
     const groups = {};
     mathQs.forEach((q) => {
@@ -325,9 +326,9 @@ async function openTricks(test, attempt, saveTest) {
     body.innerHTML = `<div class="progress-box"><div class="spinner"></div><div><strong>Creating shortcut sheets for ${topics.length} topics…</strong><div class="muted small" id="trc"></div></div></div>`;
     try {
       const halves = [topics.slice(0, 4), topics.slice(4)].filter((h) => h.length);
-      const res = await pool(halves, 2, (h) => aiCall("/api/tricks", { topics: h }, (c) => {
+      const res = await pool(halves, 1, (h) => aiCall("/api/tricks", { topics: h }, (w) => {
         const el = $("#trc", m.el);
-        if (el) el.textContent = `AI has written ${Math.round(c / 1000)}k characters…`;
+        if (el) el.textContent = w ? `The free AI is busy; continuing in ${w}s…` : "";
       }));
       test.tricks = { at: Date.now(), sheets: res.flatMap((r) => r.sheets) };
       await saveTest();

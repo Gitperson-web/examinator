@@ -1,4 +1,4 @@
-// JSON schemas for Claude structured outputs.
+// JSON schemas for the AI's structured (JSON) answers.
 // Every object lists all its properties as required and sets additionalProperties: false.
 
 const obj = (properties) => ({

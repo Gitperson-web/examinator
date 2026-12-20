@@ -6,3 +6,8 @@ dist/
 .claude/
 # Your own exam papers stay on this computer
 Class 3 and Talathi Bharti PYQ/
+
+# Cloudflare relay
+worker/node_modules/
+worker/.wrangler/
+worker/.dev.vars
