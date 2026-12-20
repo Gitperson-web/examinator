@@ -68,6 +68,19 @@ export async function imageFileToDataUrl(file, maxSide = 1600) {
   return canvas.toDataURL("image/jpeg", 0.85);
 }
 
+/** False when the text layer is mostly symbols (old Marathi/Hindi fonts, broken encodings). */
+export function textIsReadable(pages) {
+  const all = pages.flat().join(" ");
+  const chars = all.replace(/\s/g, "");
+  if (!chars.length) return false;
+  const letters = (chars.match(/[A-Za-z0-9\u0900-\u097F\u0980-\u0DFF]/g) || []).length;
+  if (letters / chars.length < 0.6) return false;
+  // Old Devanagari fonts map letters to Latin gibberish: real English words almost always contain a vowel.
+  const words = all.match(/[A-Za-z]{4,}/g) || [];
+  if (words.length > 40 && words.filter((w) => /[aeiouyAEIOUY]/.test(w)).length / words.length < 0.85) return false;
+  return true;
+}
+
 /** Rough token count, so each AI request fits the free plan's per-minute limit. */
 export function estimateTokens(s) {
   let latin = 0;
@@ -77,7 +90,7 @@ export function estimateTokens(s) {
 }
 
 /** Cut page texts into overlapping parts of at most `budget` tokens. Returns [{text, from, to}]. */
-export function chunkPages(pages, budget = 2200, overlapLines = 14) {
+export function chunkPages(pages, budget = 3500, overlapLines = 14) {
   const lines = [];
   pages.forEach((pl, i) => {
     lines.push({ s: `--- Page ${i + 1} ---`, page: i + 1 });

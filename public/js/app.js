@@ -1,7 +1,7 @@
 import { db, uid, deleteTest } from "./db.js";
 import { aiCall, pool, aiAvailable } from "./api.js";
 import { PRESETS, presetById, guessPreset } from "./presets.js";
-import { loadPdf, renderPage, extractPageTexts, pageToDataUrl, imageFileToDataUrl, chunkPages } from "./pdf.js";
+import { loadPdf, renderPage, extractPageTexts, pageToDataUrl, imageFileToDataUrl, chunkPages, textIsReadable } from "./pdf.js";
 import { parseQuestionsFromText, parseAnswerKeyText, subjectTypeFor } from "./localparser.js";
 import { $, $$, esc, rich, typeset, toast, modal, confirmBox, fmtTime, round2, scoreAttempt } from "./render.js";
 import { renderExam, leaveExamGuard } from "./exam.js";
@@ -244,24 +244,26 @@ async function createTestFromPdf(file, { parser, presetChoice, log }) {
   let questions = [];
   let meta = {};
   let keyText = "";
+  let keyImages = [];
 
   if (parser === "ai") {
     log(progressHtml("Reading text from the PDF…", 0));
     const pages = await extractPageTexts(doc);
     const textChars = pages.flat().join("").replace(/\s/g, "").length;
-    const scanned = textChars < totalPages * 80;
+    // Scanned pages, or text in old fonts that reads as symbols: let the AI read the page images instead.
+    const scanned = textChars < totalPages * 80 || !textIsReadable(pages);
     const examHint = presetChoice !== "auto" ? presetById(presetChoice).name : "";
     const jobs = scanned
       ? Array.from({ length: totalPages }, (_, i) => ({ page: i + 1 }))
       : chunkPages(pages).map((c, i, all) => ({ ...c, label: `part ${i + 1} of ${all.length} (pages ${c.from}-${c.to})` }));
-    if (scanned && totalPages > 40) throw new Error("This looks like a scanned paper with more than 40 pages. Split it into smaller PDFs for the free AI.");
+    if (scanned && totalPages > 80) throw new Error("This paper has to be read as page images, and it has more than 80 pages. Split it into smaller PDFs.");
     const waits = new Array(jobs.length).fill(0);
     let done = 0;
     const update = () =>
-      log(progressHtml(`AI is reading the paper${scanned ? " (scanned pages)" : ""}… ${done}/${jobs.length} parts done`, Math.max(...waits),
+      log(progressHtml(`AI is reading the paper… ${done}/${jobs.length} ${scanned ? "pages" : "parts"} done`, Math.max(...waits),
         `<div class="key-bar"><div style="width:${(done / jobs.length) * 100}%"></div></div>`));
     update();
-    const results = await pool(jobs, 2, async (job, i) => {
+    const results = await pool(jobs, scanned ? 6 : 4, async (job, i) => {
       const onWait = (w) => ((waits[i] = w), update());
       const r = scanned
         ? await aiCall("/api/extractImage", { image: await pageToDataUrl(doc, job.page), page: job.page, totalPages, examHint }, onWait)
@@ -290,6 +292,15 @@ async function createTestFromPdf(file, { parser, presetChoice, log }) {
     questions = [...byKey.values()];
     // Parts are read separately, so an answer key printed at the end can't reach the questions above it.
     if (!scanned && questions.some((q) => !q.answer)) keyText = findKeyText(pages, meta.answer_key_in_document);
+    // Photo-read papers: the key is usually on the last pages, which hold no questions.
+    if (scanned && questions.some((q) => !q.answer) && meta.answer_key_in_document) {
+      const keyPages = [];
+      for (let i = jobs.length - 1; i >= 0 && keyPages.length < 3; i--) {
+        if ((results[i].questions || []).length && keyPages.length) break;
+        if (!(results[i].questions || []).length || results[i].answer_key_in_document) keyPages.unshift(jobs[i].page);
+      }
+      for (const pg of keyPages.length ? keyPages : [totalPages]) keyImages.push(await pageToDataUrl(doc, pg, 1400));
+    }
     // Answers listed in a key at the end of the paper may come back as separate entries with no options; fold them in.
     if (!scanned) {
       const real = questions.filter((q) => q.type === "numeric" || q.options?.length);
@@ -333,10 +344,12 @@ async function createTestFromPdf(file, { parser, presetChoice, log }) {
       keyFrom: q.answer ? "pdf" : "",
     })),
   };
-  if (keyText) {
+  if (keyText || keyImages.length) {
     log(progressHtml("Reading the answer key in the paper…", 0));
     try {
-      await applyAnswerKeyText(test, keyText, (w) => log(progressHtml("Reading the answer key in the paper…", w)), "pdf");
+      const onWait = (w) => log(progressHtml("Reading the answer key in the paper…", w));
+      if (keyText) await applyAnswerKeyText(test, keyText, onWait, "pdf");
+      else await applyAnswerKeyImages(test, keyImages, onWait, "pdf");
     } catch (err) {
       console.warn("Answer key in the paper could not be read:", err);
     }
@@ -398,9 +411,9 @@ export async function applyAnswerKeyFile(test, file, onProgress) {
   return applyAnswerKeyImages(test, [await imageFileToDataUrl(file)], onProgress);
 }
 
-async function applyAnswerKeyImages(test, images, onProgress) {
+async function applyAnswerKeyImages(test, images, onProgress, source = "uploaded") {
   const res = await aiCall("/api/answer-key", { images, questions: test.questions.map(brief) }, onProgress);
-  const n = applyAiAnswers(test, res.answers, "uploaded");
+  const n = applyAiAnswers(test, res.answers, source);
   toast(`Answer key applied to ${n} questions.${res.notes ? " " + res.notes : ""}`, n ? "success" : "error", 6000);
   return n;
 }

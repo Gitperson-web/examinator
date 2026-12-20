@@ -95,6 +95,7 @@ export const tasks = {
       system: P.EXTRACT_SYSTEM,
       user: [{ type: "text", text: P.extractImagePrompt({ page, totalPages, examHint }) }, { type: "image_url", image_url: { url: image } }],
       schema: S.extractSchema,
+      effort: "low",
       maxTokens: 12000,
       onWait,
     });
@@ -102,7 +103,7 @@ export const tasks = {
   "answer-key"({ text, images, questions }, onWait) {
     const prompt = P.answerKeyPrompt({ text, questions, fromImage: Boolean(images?.length) });
     if (images?.length)
-      return ask({ tier: "vision", system: P.ANSWER_KEY_SYSTEM, user: [{ type: "text", text: prompt }, ...images.map((url) => ({ type: "image_url", image_url: { url } }))], schema: S.answerKeySchema, onWait });
+      return ask({ tier: "vision", system: P.ANSWER_KEY_SYSTEM, user: [{ type: "text", text: prompt }, ...images.map((url) => ({ type: "image_url", image_url: { url } }))], schema: S.answerKeySchema, effort: "low", onWait });
     return ask({ tier: "fast", system: P.ANSWER_KEY_SYSTEM, user: prompt, schema: S.answerKeySchema, effort: "low", onWait });
   },
   solve({ questions }, onWait) {
