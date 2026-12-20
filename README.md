@@ -15,14 +15,15 @@ Turn any exam question paper PDF into a timed mock test series, with automatic m
 - **Shortcut sheet:** printable revision sheets for the Maths and Reasoning topics in each test.
 - **Light and dark mode**, and everything is saved on your device. Export a backup from Settings.
 
-## AI (Groq, shared by every user)
+## AI (OpenAI first, Groq as backup, shared by every user)
 
-Nobody needs their own key. The app sends AI requests to a small relay on Cloudflare Workers (`worker/`), which holds one Groq key as a secret and forwards them to Groq. The key is never in the website or on GitHub, and the relay only answers requests from the app's own addresses.
+Nobody needs their own key. The app sends AI requests to a small relay on Cloudflare Workers (`worker/`), which holds an OpenAI key and a Groq key as secrets. The keys are never in the website or on GitHub, and the relay only answers requests from the app's own addresses.
 
 - Relay: https://examinator-ai.lohitaksha-business.workers.dev (set in `public/js/config.js`)
-- Models: `openai/gpt-oss-120b` (explanations, solving, shortcut sheets), `openai/gpt-oss-20b` (reading papers and keys), `qwen/qwen3.8-27b` (scanned pages and photos). When one model is at its limit, the relay tries the next.
-- Groq's free plan allows about 100 requests a day per model and 8,000 tokens a minute, shared by everyone. The app waits and retries when the per-minute limit is hit. Upgrading the Groq account raises the limits with no code change.
-- Each device can make 30 AI requests a minute, so one visitor can't use up the shared quota.
+- **OpenAI first:** `gpt-5.5` for explanations, solving and shortcut sheets; `gpt-5.4-mini` for reading papers, answer keys and photos.
+- **Groq backup:** if OpenAI fails for any reason (no credit, rate limit, outage), the relay uses Groq's `openai/gpt-oss-120b`, `openai/gpt-oss-20b` and `qwen/qwen3.8-27b` instead. Groq's free plan allows about 100 requests a day per model.
+- OpenAI is paid per use, for everyone who uses the site. Set a monthly budget at https://platform.openai.com/settings/organization/limits so a busy month can't surprise you.
+- Each device can make 30 AI requests a minute, so one visitor can't use up the shared quota. Models are set in `worker/src/index.js` (`TIERS`).
 
 Update the relay (from the `worker` folder):
 
@@ -30,9 +31,10 @@ Update the relay (from the `worker` folder):
 npx wrangler deploy
 ```
 
-Change the Groq key:
+Change a key:
 
 ```powershell
+npx wrangler secret put OPENAI_API_KEY
 npx wrangler secret put GROQ_API_KEY
 ```
 
@@ -73,5 +75,5 @@ The app uses relative paths, so it works the same on the custom domain.
 - `public/js/results.js`: results, review, explanations and shortcut sheets
 - `public/js/localparser.js`: offline question and answer-key parsers
 - `build.mjs`: bundles the site into `dist/`; `server.js` previews it locally
-- `worker/`: the Cloudflare relay that holds the Groq key
+- `worker/`: the Cloudflare relay that holds the AI keys
 - `sample-papers/`: a small sample paper to try

@@ -1,17 +1,20 @@
 // Examinator AI relay (Cloudflare Worker).
-// Holds the shared Groq key as a secret so it never reaches the browser or GitHub.
-// The app sends a chat request plus a "tier"; the relay picks the Groq model,
-// and moves to the next model when one is rate limited (each model has its own free limits).
+// Holds the shared AI keys as secrets so they never reach the browser or GitHub.
+// The app sends a chat request plus a "tier"; the relay tries OpenAI first and,
+// if OpenAI fails for any reason (limit, no credit, outage), falls back to Groq's models.
 
-const GROQ_URL = "https://api.groq.com/openai/v1/chat/completions";
+const URLS = {
+  openai: "https://api.openai.com/v1/chat/completions",
+  groq: "https://api.groq.com/openai/v1/chat/completions",
+};
 
 const TIERS = {
   // Reasoning-heavy work: solving, explanations, shortcut sheets.
-  smart: ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"],
-  // Transcription work: reading question papers and answer keys from text.
-  fast: ["openai/gpt-oss-20b", "openai/gpt-oss-120b", "qwen/qwen3.8-27b"],
+  smart: [["openai", "gpt-5.5"], ["groq", "openai/gpt-oss-120b"], ["groq", "openai/gpt-oss-20b"], ["groq", "qwen/qwen3.8-27b"]],
+  // Transcription work: reading question papers and answer keys.
+  fast: [["openai", "gpt-5.4-mini"], ["groq", "openai/gpt-oss-20b"], ["groq", "openai/gpt-oss-120b"], ["groq", "qwen/qwen3.8-27b"]],
   // Photos and scanned pages.
-  vision: ["qwen/qwen3.8-27b"],
+  vision: [["openai", "gpt-5.4-mini"], ["groq", "qwen/qwen3.8-27b"]],
 };
 
 const MAX_BODY_BYTES = 6 * 1024 * 1024;
@@ -39,7 +42,18 @@ function retrySeconds(res) {
   return Number.isFinite(h) && h > 0 ? h : 30;
 }
 
-function buildBody(model, req) {
+function buildBody(provider, model, req) {
+  const effort = ["low", "medium", "high"].includes(req.effort) ? req.effort : "medium";
+  if (provider === "openai") {
+    const body = {
+      model,
+      messages: req.messages,
+      max_completion_tokens: Math.min(Number(req.max_tokens) || 8000, MAX_TOKENS_CAP) + 8000,
+      reasoning_effort: effort,
+    };
+    if (req.schema) body.response_format = { type: "json_schema", json_schema: { name: "examinator_result", schema: req.schema, strict: true } };
+    return body;
+  }
   const body = {
     model,
     messages: req.messages,
@@ -54,7 +68,7 @@ function buildBody(model, req) {
     };
   }
   if (isGptOss) {
-    body.reasoning_effort = ["low", "medium", "high"].includes(req.effort) ? req.effort : "medium";
+    body.reasoning_effort = effort;
     body.include_reasoning = false;
   } else {
     body.reasoning_format = "hidden";
@@ -69,12 +83,13 @@ export default {
     const url = new URL(request.url);
 
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers });
-    if (request.method === "GET" && url.pathname === "/health") return json({ ok: true, ai: Boolean(env.GROQ_API_KEY) }, 200, headers);
+    if (request.method === "GET" && url.pathname === "/health") return json({ ok: true, openai: Boolean(env.OPENAI_API_KEY), groq: Boolean(env.GROQ_API_KEY) }, 200, headers);
     if (request.method !== "POST" || url.pathname !== "/chat") return json({ error: "Not found" }, 404, headers);
 
     const allowed = String(env.ALLOWED_ORIGINS || "").split(",").map((s) => s.trim());
     if (!allowed.includes(origin)) return json({ error: "This relay only serves the Examinator app." }, 403, headers);
-    if (!env.GROQ_API_KEY) return json({ error: "The AI key is not set on the relay." }, 500, headers);
+    const keys = { openai: env.OPENAI_API_KEY, groq: env.GROQ_API_KEY };
+    if (!keys.openai && !keys.groq) return json({ error: "The AI key is not set on the relay." }, 500, headers);
 
     if (env.LIMITER) {
       const ip = request.headers.get("cf-connecting-ip") || "unknown";
@@ -91,18 +106,18 @@ export default {
     } catch {
       return json({ error: "Bad request." }, 400, headers);
     }
-    const models = TIERS[req.tier] || TIERS.smart;
+    const models = (TIERS[req.tier] || TIERS.smart).filter(([provider]) => keys[provider]);
     if (!Array.isArray(req.messages) || !req.messages.length || req.messages.length > 8) return json({ error: "Bad request." }, 400, headers);
 
     let lastError = null;
     let minRetry = Infinity;
-    for (const model of models) {
+    for (const [provider, model] of models) {
       let res;
       try {
-        res = await fetch(GROQ_URL, {
+        res = await fetch(URLS[provider], {
           method: "POST",
-          headers: { Authorization: `Bearer ${env.GROQ_API_KEY}`, "content-type": "application/json" },
-          body: JSON.stringify(buildBody(model, req)),
+          headers: { Authorization: `Bearer ${keys[provider]}`, "content-type": "application/json" },
+          body: JSON.stringify(buildBody(provider, model, req)),
         });
       } catch {
         lastError = { status: 502, error: "Could not reach the AI service." };
@@ -111,6 +126,10 @@ export default {
       if (res.ok) {
         const data = await res.json();
         const choice = data.choices?.[0] || {};
+        if (choice.message?.refusal || (provider === "openai" && choice.finish_reason === "length")) {
+          lastError = { status: 502, error: "The AI could not produce a valid answer. Please try again." };
+          continue;
+        }
         return json({ model, content: choice.message?.content || "", finish_reason: choice.finish_reason || "" }, 200, { ...headers, "x-examinator-model": model });
       }
       const text = await res.text();
@@ -118,6 +137,12 @@ export default {
       try {
         message = JSON.parse(text).error?.message || message;
       } catch {}
+      // Any OpenAI failure (no credit, limit, outage, bad request): use the Groq backup.
+      if (provider === "openai") {
+        console.log(`OpenAI ${model} failed (${res.status}): ${message.slice(0, 200)}`);
+        lastError = { status: 502, error: "The AI is unavailable." };
+        continue;
+      }
       if (res.status === 429 || res.status === 503 || res.status === 498) {
         minRetry = Math.min(minRetry, retrySeconds(res));
         lastError = { status: 429, error: "The free AI is busy." };

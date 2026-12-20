@@ -1,4 +1,4 @@
-// AI calls go to the Examinator relay (worker/), which holds the shared Groq key.
+// AI calls go to the Examinator relay (worker/), which holds the shared OpenAI and Groq keys.
 // No key is needed or stored in the browser.
 import { RELAY_URL } from "../config.js";
 import * as S from "./schemas.js";
