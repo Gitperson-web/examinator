@@ -290,6 +290,17 @@ async function createTestFromPdf(file, { parser, presetChoice, log }) {
         }
       }
     questions = [...byKey.values()];
+    // Papers that restart numbering in each section (1-25, 1-25 …): parts read separately can name the
+    // same section differently, so give each numbering run the name most of its questions got.
+    const runs = [];
+    questions.forEach((q, i) => (i === 0 || Number(q.number) <= Number(questions[i - 1].number) ? runs.push([q]) : runs[runs.length - 1].push(q)));
+    if (runs.length > 1 && runs.every((r) => r.length >= 3))
+      runs.forEach((run, k) => {
+        const count = {};
+        run.forEach((q) => q.section && !/^general$/i.test(q.section) && (count[q.section] = (count[q.section] || 0) + 1));
+        const name = Object.entries(count).sort((a, b) => b[1] - a[1])[0]?.[0] || `Section ${k + 1}`;
+        run.forEach((q) => (q.section = name));
+      });
     // Parts are read separately, so an answer key printed at the end can't reach the questions above it.
     if (!scanned && questions.some((q) => !q.answer)) keyText = findKeyText(pages, meta.answer_key_in_document);
     // Photo-read papers: the key is usually on the last pages, which hold no questions.

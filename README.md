@@ -15,15 +15,15 @@ Turn any exam question paper PDF into a timed mock test series, with automatic m
 - **Shortcut sheet:** printable revision sheets for the Maths and Reasoning topics in each test.
 - **Light and dark mode**, and everything is saved on your device. Export a backup from Settings.
 
-## AI (OpenAI first, Groq as backup, shared by every user)
+## AI (Gemini first, free; then OpenAI and Groq as backups)
 
-Nobody needs their own key. The app sends AI requests to a small relay on Cloudflare Workers (`worker/`), which holds an OpenAI key and a Groq key as secrets. The keys are never in the website or on GitHub, and the relay only answers requests from the app's own addresses.
+Nobody needs their own key. The app sends AI requests to a small relay on Cloudflare Workers (`worker/`), which holds the Gemini, OpenAI and Groq keys as secrets. The keys are never in the website or on GitHub, and the relay only answers requests from the app's own addresses.
 
 - Relay: https://examinator-ai.lohitaksha-business.workers.dev (set in `public/js/config.js`)
-- **OpenAI first:** `gpt-5.5` for explanations, solving and shortcut sheets; `gpt-5.4-mini` for reading papers, answer keys and photos.
-- **Groq backup:** if OpenAI fails for any reason (no credit, rate limit, outage), the relay uses Groq's `openai/gpt-oss-120b`, `openai/gpt-oss-20b` and `qwen/qwen3.8-27b` instead. Groq's free plan allows about 100 requests a day per model.
-- OpenAI is paid per use, for everyone who uses the site. Set a monthly budget at https://platform.openai.com/settings/organization/limits so a busy month can't surprise you.
-- Each device can make 30 AI requests a minute, so one visitor can't use up the shared quota. Models are set in `worker/src/index.js` (`TIERS`).
+- **Google Gemini Flash-Lite first** (`gemini-flash-lite-latest`, free tier, set by `GEMINI_MODEL` in `worker/wrangler.toml`). It reads text papers, page images (scanned papers and old Marathi/Hindi fonts), answer-key photos, and writes explanations.
+- **Backups, in order:** OpenAI `gpt-5.4-mini` (only if the OpenAI account has credit), then Groq's free `gpt-oss` and `qwen` models. The relay moves on whenever one is busy, out of quota or down.
+- Gemini's free tier allows about 500 requests a day and about 10-15 a minute, shared by everyone (check the real numbers for your project in Google AI Studio). Daily counts reset at midnight Pacific time.
+- Each device can make 30 AI requests a minute, so one visitor can't use up the shared quota.
 
 Update the relay (from the `worker` folder):
 
@@ -34,6 +34,7 @@ npx wrangler deploy
 Change a key:
 
 ```powershell
+npx wrangler secret put GEMINI_API_KEY
 npx wrangler secret put OPENAI_API_KEY
 npx wrangler secret put GROQ_API_KEY
 ```

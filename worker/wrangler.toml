@@ -7,6 +7,8 @@ compatibility_date = "2026-12-01"
 ALLOWED_ORIGINS = "https://gitperson-web.github.io,http://localhost:5173,http://127.0.0.1:5173"
 # Google Gemini model used first (free tier). "gemini-flash-lite-latest" always points to the newest Flash-Lite.
 GEMINI_MODEL = "gemini-flash-lite-latest"
+# "on" lets Gemini think briefly before explanations and solving (not when reading papers).
+GEMINI_EFFORT = "on"
 
 # Per-device limit so one visitor can't use up the shared free AI quota.
 [[ratelimits]]

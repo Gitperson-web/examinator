@@ -52,7 +52,7 @@ function buildBody(provider, model, req) {
   if (provider === "gemini") {
     const body = { model, messages: req.messages, max_tokens: Math.min(Number(req.max_tokens) || 8000, MAX_TOKENS_CAP) + 4000, temperature: 0.2 };
     if (req.schema) body.response_format = { type: "json_schema", json_schema: { name: "examinator_result", schema: req.schema } };
-    if (GEMINI_EFFORT) body.reasoning_effort = req.tier === "smart" ? effort : "low";
+    if (GEMINI_EFFORT && req.tier === "smart") body.reasoning_effort = effort === "high" ? "medium" : "low";
     return body;
   }
   if (provider === "openai") {
