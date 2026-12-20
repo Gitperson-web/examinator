@@ -32,8 +32,9 @@ ${text}
 """`;
 }
 
-export function extractImagePrompt({ page, totalPages, examHint }) {
-  return `This photo is page ${page} of a ${totalPages}-page paper. Extract every question on it (skip a question cut off at the bottom of the page). Set 'page' to ${page}. If the page has no questions, return an empty questions array.
+export function extractImagePrompt({ pages, totalPages, examHint }) {
+  const many = pages.length > 1;
+  return `${many ? `These ${pages.length} photos are pages ${pages.join(", ")}` : `This photo is page ${pages[0]}`} of a ${totalPages}-page paper, in order. Extract every question on ${many ? "them" : "it"}. A question that continues from one photo to the next counts once; skip only a question cut off at the bottom of the last photo or one whose start is missing at the top of the first. Set 'page' to the page where each question starts. If there are no questions (instructions or an answer key only), return an empty questions array, but still fill the paper-level fields and any answers you can see.
 ${examHint ? `The user says this paper is for: ${examHint}.` : ""}`;
 }
 

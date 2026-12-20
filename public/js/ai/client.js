@@ -88,12 +88,12 @@ export const tasks = {
       onWait,
     });
   },
-  /** Questions from a photo of one page (scanned papers). */
-  extractImage({ image, page, totalPages, examHint }, onWait) {
+  /** Questions from photos of a few pages (scanned papers or old fonts). */
+  extractImage({ images, pages, totalPages, examHint }, onWait) {
     return ask({
       tier: "vision",
       system: P.EXTRACT_SYSTEM,
-      user: [{ type: "text", text: P.extractImagePrompt({ page, totalPages, examHint }) }, { type: "image_url", image_url: { url: image } }],
+      user: [{ type: "text", text: P.extractImagePrompt({ pages, totalPages, examHint }) }, ...images.map((url) => ({ type: "image_url", image_url: { url } }))],
       schema: S.extractSchema,
       effort: "low",
       maxTokens: 12000,

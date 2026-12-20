@@ -1,22 +1,25 @@
 // Examinator AI relay (Cloudflare Worker).
 // Holds the shared AI keys as secrets so they never reach the browser or GitHub.
-// The app sends a chat request plus a "tier"; the relay tries OpenAI first and,
-// if OpenAI fails for any reason (limit, no credit, outage), falls back to Groq's models.
+// The app sends a chat request plus a "tier"; the relay tries Google Gemini (free) first,
+// then OpenAI (if it has credit), then Groq's free models, moving on whenever one fails.
 
 const URLS = {
+  gemini: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
   openai: "https://api.openai.com/v1/chat/completions",
   groq: "https://api.groq.com/openai/v1/chat/completions",
 };
 
 const TIERS = {
   // Reasoning-heavy work: solving, explanations, shortcut sheets.
-  smart: [["openai", "gpt-5.5"], ["groq", "openai/gpt-oss-120b"], ["groq", "openai/gpt-oss-20b"], ["groq", "qwen/qwen3.8-27b"]],
+  smart: [["gemini", "GEMINI"], ["openai", "gpt-5.4-mini"], ["groq", "openai/gpt-oss-120b"], ["groq", "openai/gpt-oss-20b"], ["groq", "qwen/qwen3.8-27b"]],
   // Transcription work: reading question papers and answer keys.
-  fast: [["openai", "gpt-5.4-mini"], ["groq", "openai/gpt-oss-20b"], ["groq", "openai/gpt-oss-120b"], ["groq", "qwen/qwen3.8-27b"]],
+  fast: [["gemini", "GEMINI"], ["openai", "gpt-5.4-mini"], ["groq", "openai/gpt-oss-20b"], ["groq", "openai/gpt-oss-120b"], ["groq", "qwen/qwen3.8-27b"]],
   // Photos and scanned pages.
-  vision: [["openai", "gpt-5.4-mini"], ["groq", "qwen/qwen3.8-27b"]],
+  vision: [["gemini", "GEMINI"], ["openai", "gpt-5.4-mini"], ["groq", "qwen/qwen3.8-27b"]],
 };
 
+// Set by the env vars GEMINI_MODEL / GEMINI_EFFORT on each request.
+let GEMINI_EFFORT = false;
 const MAX_BODY_BYTES = 6 * 1024 * 1024;
 const MAX_TOKENS_CAP = 16000;
 
@@ -37,13 +40,21 @@ function json(data, status, headers) {
   return new Response(JSON.stringify(data), { status, headers: { ...headers, "content-type": "application/json" } });
 }
 
-function retrySeconds(res) {
+function retrySeconds(res, text = "") {
   const h = Number(res.headers.get("retry-after"));
-  return Number.isFinite(h) && h > 0 ? h : 30;
+  if (Number.isFinite(h) && h > 0) return h;
+  const m = /retry(?:Delay"?\s*:\s*"|\s+in\s+)(\d+(?:\.\d+)?)s/i.exec(text);
+  return m ? Math.ceil(Number(m[1])) : 30;
 }
 
 function buildBody(provider, model, req) {
   const effort = ["low", "medium", "high"].includes(req.effort) ? req.effort : "medium";
+  if (provider === "gemini") {
+    const body = { model, messages: req.messages, max_tokens: Math.min(Number(req.max_tokens) || 8000, MAX_TOKENS_CAP) + 4000, temperature: 0.2 };
+    if (req.schema) body.response_format = { type: "json_schema", json_schema: { name: "examinator_result", schema: req.schema } };
+    if (GEMINI_EFFORT) body.reasoning_effort = req.tier === "smart" ? effort : "low";
+    return body;
+  }
   if (provider === "openai") {
     const body = {
       model,
@@ -83,13 +94,14 @@ export default {
     const url = new URL(request.url);
 
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers });
-    if (request.method === "GET" && url.pathname === "/health") return json({ ok: true, openai: Boolean(env.OPENAI_API_KEY), groq: Boolean(env.GROQ_API_KEY) }, 200, headers);
+    if (request.method === "GET" && url.pathname === "/health") return json({ ok: true, gemini: Boolean(env.GEMINI_API_KEY), openai: Boolean(env.OPENAI_API_KEY), groq: Boolean(env.GROQ_API_KEY) }, 200, headers);
     if (request.method !== "POST" || url.pathname !== "/chat") return json({ error: "Not found" }, 404, headers);
 
     const allowed = String(env.ALLOWED_ORIGINS || "").split(",").map((s) => s.trim());
     if (!allowed.includes(origin)) return json({ error: "This relay only serves the Examinator app." }, 403, headers);
-    const keys = { openai: env.OPENAI_API_KEY, groq: env.GROQ_API_KEY };
-    if (!keys.openai && !keys.groq) return json({ error: "The AI key is not set on the relay." }, 500, headers);
+    const keys = { gemini: env.GEMINI_API_KEY, openai: env.OPENAI_API_KEY, groq: env.GROQ_API_KEY };
+    GEMINI_EFFORT = env.GEMINI_EFFORT === "on";
+    if (!keys.gemini && !keys.openai && !keys.groq) return json({ error: "The AI key is not set on the relay." }, 500, headers);
 
     if (env.LIMITER) {
       const ip = request.headers.get("cf-connecting-ip") || "unknown";
@@ -106,7 +118,8 @@ export default {
     } catch {
       return json({ error: "Bad request." }, 400, headers);
     }
-    const models = (TIERS[req.tier] || TIERS.smart).filter(([provider]) => keys[provider]);
+    const geminiModel = env.GEMINI_MODEL || "gemini-flash-lite-latest";
+    const models = (TIERS[req.tier] || TIERS.smart).filter(([provider]) => keys[provider]).map(([p, m]) => [p, m === "GEMINI" ? geminiModel : m]);
     if (!Array.isArray(req.messages) || !req.messages.length || req.messages.length > 8) return json({ error: "Bad request." }, 400, headers);
 
     let lastError = null;
@@ -126,7 +139,7 @@ export default {
       if (res.ok) {
         const data = await res.json();
         const choice = data.choices?.[0] || {};
-        if (choice.message?.refusal || (provider === "openai" && choice.finish_reason === "length")) {
+        if (choice.message?.refusal || (provider !== "groq" && choice.finish_reason === "length") || (provider === "gemini" && !choice.message?.content)) {
           lastError = { status: 502, error: "The AI could not produce a valid answer. Please try again." };
           continue;
         }
@@ -137,14 +150,22 @@ export default {
       try {
         message = JSON.parse(text).error?.message || message;
       } catch {}
-      // Any OpenAI failure (no credit, limit, outage, bad request): use the Groq backup.
-      if (provider === "openai") {
-        console.log(`OpenAI ${model} failed (${res.status}): ${message.slice(0, 200)}`);
-        lastError = { status: 502, error: "The AI is unavailable." };
+      // Gemini busy for a minute: remember how long, so the app can wait if every backup fails too.
+      if (provider === "gemini" && res.status === 429) {
+        const daily = /per.?day|PerDay|daily/i.test(text);
+        if (!daily) minRetry = Math.min(minRetry, retrySeconds(res, text));
+        console.log(`Gemini ${model} rate limited (${daily ? "daily" : "per minute"})`);
+        lastError = { status: 429, error: "The free AI is busy." };
+        continue;
+      }
+      // Any other Gemini or OpenAI failure (no credit, outage, bad request): try the next one.
+      if (provider !== "groq") {
+        console.log(`${provider} ${model} failed (${res.status}): ${message.slice(0, 200)}`);
+        if (lastError?.status !== 429) lastError = { status: 502, error: "The AI is unavailable." };
         continue;
       }
       if (res.status === 429 || res.status === 503 || res.status === 498) {
-        minRetry = Math.min(minRetry, retrySeconds(res));
+        minRetry = Math.min(minRetry, retrySeconds(res, text));
         lastError = { status: 429, error: "The free AI is busy." };
         continue;
       }

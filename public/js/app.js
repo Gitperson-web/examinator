@@ -254,19 +254,19 @@ async function createTestFromPdf(file, { parser, presetChoice, log }) {
     const scanned = textChars < totalPages * 80 || !textIsReadable(pages);
     const examHint = presetChoice !== "auto" ? presetById(presetChoice).name : "";
     const jobs = scanned
-      ? Array.from({ length: totalPages }, (_, i) => ({ page: i + 1 }))
+      ? Array.from({ length: Math.ceil(totalPages / 3) }, (_, i) => ({ pages: [i * 3 + 1, i * 3 + 2, i * 3 + 3].filter((p) => p <= totalPages) }))
       : chunkPages(pages).map((c, i, all) => ({ ...c, label: `part ${i + 1} of ${all.length} (pages ${c.from}-${c.to})` }));
     if (scanned && totalPages > 80) throw new Error("This paper has to be read as page images, and it has more than 80 pages. Split it into smaller PDFs.");
     const waits = new Array(jobs.length).fill(0);
     let done = 0;
     const update = () =>
-      log(progressHtml(`AI is reading the paper… ${done}/${jobs.length} ${scanned ? "pages" : "parts"} done`, Math.max(...waits),
+      log(progressHtml(`AI is reading the paper… ${done}/${jobs.length} parts done`, Math.max(...waits),
         `<div class="key-bar"><div style="width:${(done / jobs.length) * 100}%"></div></div>`));
     update();
-    const results = await pool(jobs, scanned ? 6 : 4, async (job, i) => {
+    const results = await pool(jobs, 3, async (job, i) => {
       const onWait = (w) => ((waits[i] = w), update());
       const r = scanned
-        ? await aiCall("/api/extractImage", { image: await pageToDataUrl(doc, job.page), page: job.page, totalPages, examHint }, onWait)
+        ? await aiCall("/api/extractImage", { images: await Promise.all(job.pages.map((p) => pageToDataUrl(doc, p, 1300))), pages: job.pages, totalPages, examHint }, onWait)
         : await aiCall("/api/extract", { text: job.text, partLabel: job.label, totalPages, examHint }, onWait);
       done++;
       update();
@@ -297,9 +297,9 @@ async function createTestFromPdf(file, { parser, presetChoice, log }) {
       const keyPages = [];
       for (let i = jobs.length - 1; i >= 0 && keyPages.length < 3; i--) {
         if ((results[i].questions || []).length && keyPages.length) break;
-        if (!(results[i].questions || []).length || results[i].answer_key_in_document) keyPages.unshift(jobs[i].page);
+        if (!(results[i].questions || []).length || results[i].answer_key_in_document) keyPages.unshift(...jobs[i].pages);
       }
-      for (const pg of keyPages.length ? keyPages : [totalPages]) keyImages.push(await pageToDataUrl(doc, pg, 1400));
+      for (const pg of keyPages.length ? keyPages.slice(-4) : [totalPages]) keyImages.push(await pageToDataUrl(doc, pg, 1400));
     }
     // Answers listed in a key at the end of the paper may come back as separate entries with no options; fold them in.
     if (!scanned) {
