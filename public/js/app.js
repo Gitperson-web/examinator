@@ -254,7 +254,8 @@ async function createTestFromPdf(file, { parser, presetChoice, log }) {
     const scanned = textChars < totalPages * 80 || !textIsReadable(pages);
     const examHint = presetChoice !== "auto" ? presetById(presetChoice).name : "";
     const jobs = scanned
-      ? Array.from({ length: Math.ceil(totalPages / 3) }, (_, i) => ({ pages: [i * 3 + 1, i * 3 + 2, i * 3 + 3].filter((p) => p <= totalPages) }))
+      ? // 3 pages per request, plus a look at the next page so a question that runs onto it is read whole.
+        Array.from({ length: Math.ceil(totalPages / 3) }, (_, i) => ({ pages: [i * 3 + 1, i * 3 + 2, i * 3 + 3].filter((p) => p <= totalPages), next: i * 3 + 4 <= totalPages ? i * 3 + 4 : 0 }))
       : chunkPages(pages).map((c, i, all) => ({ ...c, label: `part ${i + 1} of ${all.length} (pages ${c.from}-${c.to})` }));
     if (scanned && totalPages > 80) throw new Error("This paper has to be read as page images, and it has more than 80 pages. Split it into smaller PDFs.");
     const waits = new Array(jobs.length).fill(0);
@@ -266,7 +267,7 @@ async function createTestFromPdf(file, { parser, presetChoice, log }) {
     const results = await pool(jobs, 3, async (job, i) => {
       const onWait = (w) => ((waits[i] = w), update());
       const r = scanned
-        ? await aiCall("/api/extractImage", { images: await Promise.all(job.pages.map((p) => pageToDataUrl(doc, p, 1300))), pages: job.pages, totalPages, examHint }, onWait)
+        ? await aiCall("/api/extractImage", { images: await Promise.all([...job.pages, ...(job.next ? [job.next] : [])].map((p) => pageToDataUrl(doc, p, 1300))), pages: job.pages, next: job.next, totalPages, examHint }, onWait)
         : await aiCall("/api/extract", { text: job.text, partLabel: job.label, totalPages, examHint }, onWait);
       done++;
       update();
@@ -290,6 +291,23 @@ async function createTestFromPdf(file, { parser, presetChoice, log }) {
         }
       }
     questions = [...byKey.values()];
+    // A question split between two parts can come back twice, once without its question text:
+    // same number and same options means the same question, so keep the copy with the longer text.
+    const optKey = (q) => {
+      const o = (q.options || []).map((x) => norm(x.text)).join("/");
+      return (q.options || []).length > 1 && o.length > 8 ? `${q.number}|${o}` : "";
+    };
+    const best = new Map();
+    for (const q of questions) {
+      const k = optKey(q);
+      const prev = k && best.get(k);
+      if (k && (!prev || String(q.text).trim().length > String(prev.text).trim().length)) best.set(k, q);
+    }
+    for (const q of questions) {
+      const keep = best.get(optKey(q));
+      if (keep && keep !== q && !keep.answer && q.answer) keep.answer = q.answer;
+    }
+    questions = questions.filter((q) => !optKey(q) || best.get(optKey(q)) === q);
     // Papers that restart numbering in each section (1-25, 1-25 …): parts read separately can name the
     // same section differently, so give each numbering run the name most of its questions got.
     const runs = [];
@@ -346,7 +364,7 @@ async function createTestFromPdf(file, { parser, presetChoice, log }) {
     sectional: buildSectional(preset, sections),
     keySource: questions.some((q) => q.answer) ? "pdf" : null,
     pdfId: uid(),
-    questions: questions.map(abcdLabels).map((q, i) => ({
+    questions: questions.map(fixScripts).map(abcdLabels).map((q, i) => ({
       ...q,
       id: `q${i + 1}`,
       idx: i + 1,
@@ -391,6 +409,17 @@ function buildSectional(preset, sections) {
 }
 
 // ---------- Answer key helpers ----------
+/** The AI sometimes types a look-alike letter from another script inside a Marathi/Hindi word
+ *  (Bengali, Oriya or Tamil vowel signs, Arabic alif): turn those back into Devanagari. */
+function fixScripts(q) {
+  const fix = (t) =>
+    String(t ?? "")
+      .replace(/([\u0900-\u097F])([\u0980-\u0D7F]+)/g, (_, a, b) => a + [...b].map((c) => String.fromCharCode(0x0900 + (c.charCodeAt(0) & 0x7f))).join(""))
+      .replace(/([\u0900-\u097F])\u0627/g, "$1\u093E")
+      .replace(/([\u0900-\u097F])\u06D4/g, "$1.");
+  return { ...q, text: fix(q.text), passage: fix(q.passage), options: (q.options || []).map((o) => ({ ...o, text: fix(o.text) })) };
+}
+
 /** Options always show as A, B, C, D… (papers print 1-4, a-d or (i)-(iv)); the answer follows its option. */
 function abcdLabels(q) {
   if (!q.options?.length) return q;
@@ -593,7 +622,7 @@ async function renderSetup(id) {
           return `
         <div class="q-preview ${q.answer ? "" : "missing"}" data-q="${q.id}">
           <div class="row between wrap">
-            <span class="row wrap"><span class="q-num">Q${q.idx}</span>${q.topic ? `<span class="chip">${esc(q.topic)}</span>` : ""}${q.has_figure ? `<span class="chip gray">Has figure</span>` : ""}</span>
+            <span class="row wrap"><span class="q-num">Q${q.idx}</span>${q.topic ? `<span class="chip">${esc(q.topic)}</span>` : ""}${q.has_figure ? `<span class="chip gray">Has figure</span>` : ""}${String(q.text || "").trim().length < 3 ? `<span class="small warn-text" style="font-weight:600">Question text missing: check the page</span>` : ""}</span>
             <span class="row">
               <button class="link" data-page="${q.page || 1}">Page ${q.page || "?"}</button>
               <button class="icon-btn" data-delq="${q.id}" aria-label="Remove question ${q.idx}" title="Remove question">${icon("trash", 16)}</button>

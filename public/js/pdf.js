@@ -90,7 +90,7 @@ export function estimateTokens(s) {
 }
 
 /** Cut page texts into overlapping parts of at most `budget` tokens. Returns [{text, from, to}]. */
-export function chunkPages(pages, budget = 3500, overlapLines = 14) {
+export function chunkPages(pages, budget = 3500, overlapLines = 30) {
   const lines = [];
   pages.forEach((pl, i) => {
     lines.push({ s: `--- Page ${i + 1} ---`, page: i + 1 });

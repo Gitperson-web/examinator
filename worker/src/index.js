@@ -122,6 +122,10 @@ export default {
     const models = (TIERS[req.tier] || TIERS.smart).filter(([provider]) => keys[provider]).map(([p, m]) => [p, m === "GEMINI" ? geminiModel : m]);
     if (!Array.isArray(req.messages) || !req.messages.length || req.messages.length > 8) return json({ error: "Bad request." }, 400, headers);
 
+    // Photos: Groq's backup model misreads Marathi/Hindi pages, so when Gemini is only busy for a
+    // moment, ask the app to wait and retry Gemini. Backups are used only if Gemini's daily limit is spent.
+    const waitForGemini = req.tier === "vision";
+    const busy = (s) => json({ error: "The free AI is busy.", retry_after: s }, 429, { ...headers, "retry-after": String(s) });
     let lastError = null;
     let minRetry = Infinity;
     for (const [provider, model] of models) {
@@ -155,9 +159,11 @@ export default {
         const daily = /per.?day|PerDay|daily/i.test(text);
         if (!daily) minRetry = Math.min(minRetry, retrySeconds(res, text));
         console.log(`Gemini ${model} rate limited (${daily ? "daily" : "per minute"})`);
+        if (!daily && waitForGemini) return busy(Math.min(60, retrySeconds(res, text)));
         lastError = { status: 429, error: "The free AI is busy." };
         continue;
       }
+      if (provider === "gemini" && res.status === 503 && waitForGemini) return busy(8);
       // Any other Gemini or OpenAI failure (no credit, outage, bad request): try the next one.
       if (provider !== "groq") {
         console.log(`${provider} ${model} failed (${res.status}): ${message.slice(0, 200)}`);

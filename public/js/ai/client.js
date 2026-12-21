@@ -39,7 +39,7 @@ async function ask({ tier = "smart", system, user, schema, effort = "medium", ma
       { role: "user", content: user },
     ],
   });
-  for (let attempt = 0; attempt < 6; attempt++) {
+  for (let attempt = 0; attempt < 10; attempt++) {
     let res;
     try {
       res = await fetch(RELAY_URL + "/chat", { method: "POST", headers: { "content-type": "application/json" }, body });
@@ -89,11 +89,11 @@ export const tasks = {
     });
   },
   /** Questions from photos of a few pages (scanned papers or old fonts). */
-  extractImage({ images, pages, totalPages, examHint }, onWait) {
+  extractImage({ images, pages, next, totalPages, examHint }, onWait) {
     return ask({
       tier: "vision",
       system: P.EXTRACT_SYSTEM,
-      user: [{ type: "text", text: P.extractImagePrompt({ pages, totalPages, examHint }) }, ...images.map((url) => ({ type: "image_url", image_url: { url } }))],
+      user: [{ type: "text", text: P.extractImagePrompt({ pages, next, totalPages, examHint }) }, ...images.map((url) => ({ type: "image_url", image_url: { url } }))],
       schema: S.extractSchema,
       effort: "low",
       maxTokens: 12000,

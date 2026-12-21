@@ -13,6 +13,7 @@ function formatQuestion(q, { withKey = false, withUser = false } = {}) {
 
 export const EXTRACT_SYSTEM = `You convert exam question papers into clean structured data for an online mock-test app. You receive either text extracted from a PDF (layout may be lost: options can run together on one line, and page markers look like '--- Page 3 ---') or a photo of a page.
 Transcribe questions faithfully and completely: never invent, merge, skip or summarise questions.
+Every question you return must have its question text (the line that asks something, plus any statements, word, sentence or series it is about). Never return a question that is only options: if you cannot see where a question starts, leave it out, because it is read in full from the neighbouring part or page.
 Ignore instructions pages, rough-work areas, headers, footers, watermarks and advertisements.
 Write mathematics in LaTeX between $...$ (for example $\\frac{3}{4}$, $x^2$, $\\sqrt{2}$). Keep Hindi or other languages as printed; if the paper is bilingual, keep only the English version of each question unless there is no English.
 For comprehension or data-interpretation sets, copy the shared passage/table into the 'passage' field of every question in that set.
@@ -34,9 +35,14 @@ ${text}
 """`;
 }
 
-export function extractImagePrompt({ pages, totalPages, examHint }) {
+export function extractImagePrompt({ pages, next, totalPages, examHint }) {
   const many = pages.length > 1;
-  return `${many ? `These ${pages.length} photos are pages ${pages.join(", ")}` : `This photo is page ${pages[0]}`} of a ${totalPages}-page paper, in order. Extract every question on ${many ? "them" : "it"}. A question that continues from one photo to the next counts once; skip only a question cut off at the bottom of the last photo or one whose start is missing at the top of the first. Set 'page' to the page where each question starts. If there are no questions (instructions or an answer key only), return an empty questions array, but still fill the paper-level fields and any answers you can see.
+  const first = pages[0];
+  const last = pages[pages.length - 1];
+  return `${many ? `The first ${pages.length} photos are pages ${pages.join(", ")}` : `The first photo is page ${first}`} of a ${totalPages}-page paper, in order.${
+    next ? ` The last photo is page ${next}: it is there only so you can finish a question that starts on page ${last} and continues onto page ${next}. Do not return questions that start on page ${next}.` : ""
+  }
+Extract every question that starts on page${many ? `s ${first}-${last}` : ` ${first}`}. A question that continues from one photo to the next counts once, with its full text and all its options. Leave out a question whose beginning is not visible at the top of page ${first}: it belongs to the previous pages and is read with them. Set 'page' to the page where each question starts. If there are no questions (instructions or an answer key only), return an empty questions array, but still fill the paper-level fields and any answers you can see.
 ${examHint ? `The user says this paper is for: ${examHint}.` : ""}`;
 }
 
