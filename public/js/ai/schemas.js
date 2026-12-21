@@ -27,7 +27,7 @@ const question = obj({
   topic: str("Specific topic, e.g. 'Time and Work', 'Syllogism', 'Synonyms', 'Modern History'."),
   type: { type: "string", enum: ["mcq", "numeric"], description: "mcq = choose an option; numeric = type a number." },
   passage: str("Shared passage, data table or directions this question depends on, repeated for every question of the set. Empty string if none."),
-  text: str("Full question text. Use $...$ LaTeX for maths. Use markdown tables for data tables."),
+  text: str("Full question text, including every statement, Assertion/Reason and matching list printed before the answer choices; each statement on its own line. Use $...$ LaTeX for maths. Use markdown tables for data tables and matching lists."),
   options: arr(option, "Options in order. Empty array for numeric questions."),
   answer: str("Correct answer if the document gives it (answer key, 'Ans:', solutions): the option label (A-D) or the numeric value. Empty string if not given in the document."),
   solution: str("Solution or explanation printed in the document for this question. Empty string if none."),

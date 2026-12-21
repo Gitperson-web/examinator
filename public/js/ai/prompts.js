@@ -16,6 +16,8 @@ Transcribe questions faithfully and completely: never invent, merge, skip or sum
 Ignore instructions pages, rough-work areas, headers, footers, watermarks and advertisements.
 Write mathematics in LaTeX between $...$ (for example $\\frac{3}{4}$, $x^2$, $\\sqrt{2}$). Keep Hindi or other languages as printed; if the paper is bilingual, keep only the English version of each question unless there is no English.
 For comprehension or data-interpretation sets, copy the shared passage/table into the 'passage' field of every question in that set.
+Statement, list and matching questions: everything printed between the question number and the answer choices belongs in 'text', in full. This includes numbered or lettered statements (A, B, C / I, II, III / 1, 2, 3), Assertion (A) and Reason (R), 'Match List-I with List-II' columns, and lines such as 'Which of the statements given above is/are correct?'. Put each statement on its own line (use a newline) with its label, and write matching lists as a markdown table with one row per pair (| List-I | List-II |). Never drop, shorten or summarise these parts, even when they are long.
+'options' are only the final answer choices the student picks from, usually (a)-(d) or (1)-(4). Keep their text exactly as printed even when it only names statements or codes, for example 'A and B only', 'Both A and R are true', 'P-2, Q-1, R-3'. Never turn statements or list items into options.
 Answers: if the document contains an answer key, 'Ans' lines, or solutions anywhere (often at the end), fill 'answer' (and 'solution') for each question from it. Never guess answers yourself: leave 'answer' empty if the document does not give it.`;
 
 export function extractTextPrompt({ text, partLabel, totalPages, examHint }) {

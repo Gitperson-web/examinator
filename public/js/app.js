@@ -346,7 +346,7 @@ async function createTestFromPdf(file, { parser, presetChoice, log }) {
     sectional: buildSectional(preset, sections),
     keySource: questions.some((q) => q.answer) ? "pdf" : null,
     pdfId: uid(),
-    questions: questions.map((q, i) => ({
+    questions: questions.map(abcdLabels).map((q, i) => ({
       ...q,
       id: `q${i + 1}`,
       idx: i + 1,
@@ -391,6 +391,22 @@ function buildSectional(preset, sections) {
 }
 
 // ---------- Answer key helpers ----------
+/** Options always show as A, B, C, D… (papers print 1-4, a-d or (i)-(iv)); the answer follows its option. */
+function abcdLabels(q) {
+  if (!q.options?.length) return q;
+  const clean = (x) => String(x ?? "").trim().replace(/^\(|\)$/g, "").replace(/[.)]$/, "").toUpperCase();
+  const map = new Map();
+  const options = q.options.map((o, i) => ({ ...o, label: String.fromCharCode(65 + i) }));
+  options.forEach((o, i) => map.set(String(i + 1), o.label)); // "Ans: 3" means the third option
+  q.options.forEach((o, i) => map.set(clean(o.label), options[i].label)); // printed labels win
+  const answer = String(q.answer || "")
+    .split(/\s*,\s*/)
+    .filter(Boolean)
+    .map((a) => map.get(clean(a)) || (/^[a-z]$/i.test(clean(a)) ? clean(a) : a.trim()))
+    .join(",");
+  return { ...q, options, answer };
+}
+
 const brief = (q) => ({ idx: q.idx, number: q.number, section: q.section, type: q.type, options: q.options, text: q.text });
 
 function applyAiAnswers(test, answers, source) {
