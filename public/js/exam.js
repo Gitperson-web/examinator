@@ -231,7 +231,9 @@ function select(id) {
 }
 
 function choose(label) {
-  resp(cur()).answer = label;
+  const r = resp(cur());
+  if (r.answer && r.answer !== label) (r.changes ||= []).push(r.answer); // for the "changed answers" analysis
+  r.answer = label;
   $$(".opt").forEach((el) => el.classList.toggle("chosen", el.dataset.label === label));
   $$(".opt input").forEach((el) => (el.checked = el.value === label));
   drawPalette();

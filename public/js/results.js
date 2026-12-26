@@ -1,11 +1,77 @@
 // Results & review: score analysis, per-question review, AI explanations and shortcut sheets.
-import { db } from "./db.js";
+import { db, uid } from "./db.js";
 import { aiCall, pool } from "./api.js";
 import { $, $$, esc, rich, typeset, toast, modal, fmtTime, round2, judge, scoreAttempt } from "./render.js";
-import { aiReady, showPage } from "./app.js";
+import { aiReady, showPage, solveWithAi } from "./app.js";
+import { analyse, insightsHtml, sectionsHtml, marksHtml, timeHtml, paceHtml, mapHtml, topicsHtml, compareHtml } from "./analysis.js";
 import { icon } from "./icons.js";
 
 const STATUS_LABEL = { correct: "Correct", wrong: "Wrong", skipped: "Not attempted", nokey: "No answer key" };
+
+// Tests whose missing answers the AI is working out right now: test id -> { done, total, wait }.
+const solving = new Map();
+const solveErrors = new Map();
+
+const solveText = (s) => `<div class="spinner" aria-hidden="true"></div><div><strong>Marking your test… ${s.done} of ${s.total} answers worked out</strong><div class="muted small">${s.wait ? `The free AI is busy; continuing in ${s.wait}s…` : "This paper has no answer key, so the AI is solving it. Your score and analysis will appear here."}</div><div class="key-bar"><div style="width:${s.total ? (s.done / s.total) * 100 : 0}%"></div></div></div>`;
+
+/** Copy answers that `from` has and `to` lacks. */
+function copyAnswers(from, to) {
+  for (const q of to.questions) {
+    const f = !q.answer && from.questions.find((x) => x.id === q.id);
+    if (f?.aiTried) q.aiTried = true;
+    if (f?.answer) Object.assign(q, { answer: f.answer, keyFrom: f.keyFrom, aiConfidence: f.aiConfidence });
+  }
+  to.keySource ||= from.keySource;
+}
+
+/** Let the AI answer the questions that have no key, saving after each batch, then redraw the open result. */
+async function solveMissing(view, test) {
+  if (solving.has(test.id)) return;
+  const state = { done: 0, total: test.questions.filter((q) => !q.answer).length, wait: 0 };
+  solving.set(test.id, state);
+  solveErrors.delete(test.id);
+  const draw = () => {
+    const el = $(`[data-solving="${test.id}"]`);
+    if (el) el.innerHTML = solveText(state);
+  };
+  draw();
+  let saved = Promise.resolve();
+  const saveBatch = () =>
+    (saved = saved.then(async () => {
+      const fresh = await db.get("tests", test.id); // a key added meanwhile wins over the AI
+      if (!fresh) return;
+      copyAnswers(test, fresh);
+      await db.put("tests", fresh);
+    }));
+  try {
+    await solveWithAi(test, (done, total) => (Object.assign(state, { done, total }), draw()), true, { onWait: (w) => ((state.wait = w), draw()), onBatch: saveBatch });
+  } catch (err) {
+    solveErrors.set(test.id, err.message);
+  }
+  await saved.catch(() => {});
+  solving.delete(test.id);
+  const open = /^#\/attempt\/([\w-]+)$/.exec(location.hash)?.[1];
+  const shown = open && (await db.get("attempts", open));
+  if (shown?.testId === test.id) renderResults(view, open);
+}
+
+/** A new test made of the given questions, for practice. */
+async function makePractice(test, questions) {
+  const copy = structuredClone({ ...test, questions });
+  const pdf = await db.get("pdfs", test.pdfId);
+  copy.id = uid();
+  copy.pdfId = uid(); // its own copy, so deleting either test leaves the other's pages alone
+  copy.createdAt = Date.now();
+  copy.title = `Practice: ${test.title.replace(/^Practice: /, "")}`;
+  copy.durationMin = Math.max(5, Math.ceil((test.durationMin / test.questions.length) * questions.length));
+  copy.questions.forEach((q, i) => Object.assign(q, { id: `q${i + 1}`, idx: i + 1 }));
+  copy.sections = [...new Set(copy.questions.map((q) => q.section))];
+  copy.sectional = { enabled: false, times: {} };
+  delete copy.tricks;
+  if (pdf) await db.put("pdfs", { ...pdf, id: copy.pdfId });
+  await db.put("tests", copy);
+  return copy.id;
+}
 
 export async function renderResults(view, attemptId) {
   const attempt = await db.get("attempts", attemptId);
@@ -15,27 +81,12 @@ export async function renderResults(view, attemptId) {
   const all = (await db.byIndex("attempts", "testId", test.id)).filter((a) => a.submittedAt).sort((a, b) => a.submittedAt - b.submittedAt);
   const { total: T, sections } = scoreAttempt(test, attempt);
   const pct = T.max ? Math.max(0, T.score / T.max) : 0;
-  const saveTest = () => db.put("tests", test);
+  const saveTest = async () => {
+    const fresh = await db.get("tests", test.id);
+    if (fresh) copyAnswers(fresh, test);
+    await db.put("tests", test);
+  };
 
-  // Topic analysis
-  const topics = {};
-  test.questions.forEach((q) => {
-    const v = judge(q, attempt.responses[q.id]?.answer);
-    const k = q.topic || q.section;
-    const t = (topics[k] ||= { topic: k, subject_type: q.subject_type, correct: 0, wrong: 0, skipped: 0, total: 0 });
-    t.total++;
-    if (v === "correct") t.correct++;
-    else if (v === "wrong") t.wrong++;
-    else if (v === "skipped") t.skipped++;
-  });
-  const weak = Object.values(topics)
-    .filter((t) => t.total >= 1 && t.wrong + t.skipped > 0)
-    .sort((a, b) => a.correct / a.total - b.correct / b.total || b.total - a.total)
-    .slice(0, 6);
-  const slowest = test.questions
-    .map((q) => ({ q, t: attempt.responses[q.id]?.time || 0 }))
-    .sort((a, b) => b.t - a.t)
-    .slice(0, 5);
   const avgTime = T.attempted ? T.time / Math.max(1, T.attempted) : 0;
   const R = 54, C = 2 * Math.PI * R;
 
@@ -43,7 +94,15 @@ export async function renderResults(view, attemptId) {
   const best = Math.max(...all.map((a) => scoreAttempt(test, a).total.score));
   const idx = all.findIndex((a) => a.id === attempt.id);
   const prev = idx > 0 ? scoreAttempt(test, all[idx - 1]).total.score : null;
-  const delta = prev === null ? null : round2(T.score - prev);
+  const A = analyse(test, attempt, idx > 0 ? all[idx - 1] : null);
+  const unmarked = T.nokey > 0 && !A.marked; // nothing could be marked yet: show dashes, not zeros
+  const missing = test.questions.filter((q) => !q.answer);
+  const solveError = solveErrors.get(test.id);
+  // Solve once by itself; questions the AI could not answer are left for the button.
+  const autoSolve = T.nokey > 0 && aiReady() && !solveError && !solving.has(test.id) && missing.some((q) => !q.aiTried);
+  const aiKeys = test.questions.filter((q) => q.answer && q.keyFrom === "ai").length;
+  const redo = [...A.wrong, ...A.skipped].map((x) => x.q);
+  const delta = unmarked || prev === null ? null : round2(T.score - prev);
   view.innerHTML = `
   <div class="page-head">
     <div style="min-width:0">
@@ -57,53 +116,56 @@ export async function renderResults(view, attemptId) {
     </div>
   </div>
 
-  ${T.nokey ? `<div class="banner warn">${icon("alert")}<span>${T.nokey} answered question(s) have no answer key, so they aren't marked yet. <a href="#/test/${test.id}">Add the answer key</a> or let the AI solve them — this result updates automatically.</span></div>` : ""}
+  ${solving.has(test.id) || autoSolve
+    ? `<div class="progress-box" style="margin:0 0 20px" data-solving="${test.id}" role="status">${solveText(solving.get(test.id) || { done: 0, total: missing.length, wait: 0 })}</div>`
+    : T.nokey ? `<div class="banner warn">${icon("alert")}<span><strong>${T.nokey} of your answers ${T.nokey === 1 ? "isn't" : "aren't"} marked yet</strong> because the paper has no answer key for ${T.nokey === 1 ? "it" : "them"}.${solveError ? ` The AI stopped: ${esc(solveError)}` : ""} <button class="link" id="solveNow">Let the AI solve ${missing.length === 1 ? "it" : "them"}</button> or <a href="#/test/${test.id}">add the answer key</a>.</span></div>` : ""}
+  ${aiKeys ? `<div class="banner info">${icon("sparkle")}<span><strong>${aiKeys === test.questions.length ? "This score uses answers worked out by the AI" : `${aiKeys} answers here were worked out by the AI`}</strong>, not an official key, so some may be wrong, especially in current affairs. ${A.lowConfidence.length ? `The AI was unsure about <button class="link" data-show="${A.lowConfidence.map((x) => x.q.id).join(" ")}">${A.lowConfidence.length} question${A.lowConfidence.length > 1 ? "s" : ""}</button>. ` : ""}<a href="#/test/${test.id}">Add the official key</a> to re-mark this result.</span></div>` : ""}
 
   <div class="result-top">
     <section class="card score-card">
       <div class="ring-wrap">
-        <svg viewBox="0 0 120 120" class="ring" role="img" aria-label="Score ${round2(T.score)} out of ${round2(T.max)}"><circle cx="60" cy="60" r="${R}" class="ring-bg"/><circle cx="60" cy="60" r="${R}" class="ring-fg ${pct >= 0.6 ? "good" : pct >= 0.35 ? "mid" : "low"}" stroke-dasharray="${C}" stroke-dashoffset="${C * (1 - pct)}"/></svg>
-        <div class="score-text"><strong>${round2(T.score)}</strong><span>out of ${round2(T.max)}</span></div>
+        <svg viewBox="0 0 120 120" class="ring" role="img" aria-label="${unmarked ? "Not marked yet" : `Score ${round2(T.score)} out of ${round2(T.max)}`}"><circle cx="60" cy="60" r="${R}" class="ring-bg"/><circle cx="60" cy="60" r="${R}" class="ring-fg ${pct >= 0.6 ? "good" : pct >= 0.35 ? "mid" : "low"}" stroke-dasharray="${C}" stroke-dashoffset="${C * (1 - pct)}"/></svg>
+        <div class="score-text"><strong>${unmarked ? "–" : round2(T.score)}</strong><span>${unmarked ? "not marked yet" : `out of ${round2(T.max)}`}</span></div>
       </div>
       <div class="score-side">
         ${delta !== null ? `<span class="score-pill ${delta >= 0 ? "good" : "low"}">${delta >= 0 ? "+" : ""}${delta} since last attempt</span>` : `<span class="muted small">First attempt</span>`}
       </div>
     </section>
     <section class="tiles" aria-label="Summary">
-      <div class="tile good"><span>${T.correct}</span>Correct</div>
-      <div class="tile bad"><span>${T.wrong}</span>Wrong</div>
+      <div class="tile good"><span>${unmarked ? "–" : T.correct}</span>Correct</div>
+      <div class="tile bad"><span>${unmarked ? "–" : T.wrong}</span>Wrong</div>
       <div class="tile"><span>${T.skipped}</span>Not attempted</div>
-      <div class="tile"><span>${Math.round(T.accuracy)}%</span>Accuracy</div>
+      <div class="tile"><span>${unmarked ? "–" : Math.round(T.accuracy) + "%"}</span>Accuracy</div>
       <div class="tile"><span>${fmtTime(T.time)}</span>Time taken</div>
       <div class="tile"><span>${Math.round(avgTime)}s</span>Per attempted question</div>
-      <div class="tile ${T.wrong * test.marking.wrong ? "bad" : ""}"><span>${T.wrong * test.marking.wrong ? "−" + round2(T.wrong * test.marking.wrong) : "0"}</span>Lost to negative marks</div>
-      <div class="tile"><span>${round2(best)}</span>Best score</div>
+      <div class="tile ${T.wrong * test.marking.wrong ? "bad" : ""}"><span>${T.wrong * test.marking.wrong ? "−" + round2(T.wrong * test.marking.wrong) : unmarked ? "–" : "0"}</span>Lost to negative marks</div>
+      <div class="tile"><span>${unmarked ? "–" : round2(best)}</span>Best score</div>
     </section>
   </div>
 
-  <div class="two-col">
-    <section class="card" style="flex:3 1 520px">
+  ${insightsHtml(A)}
+
+  ${!unmarked && redo.length ? `<section class="card practice"><div><h2>Practise your mistakes</h2><p class="muted">Take a short timed test of just the ${redo.length} question${redo.length > 1 ? "s" : ""} you got wrong or left blank.</p></div><button class="btn primary" id="practice">${icon("play", 14)} Create practice test</button></section>` : ""}
+
+  <div class="an-grid">
+    <section class="card">
       <h2>Section-wise</h2>
-      <div class="table-wrap"><table class="md-table full" style="min-width:540px"><thead><tr>
-        <th scope="col" style="width:34%">Section</th><th scope="col" style="width:16%">Score</th><th scope="col" style="width:10%">Right</th><th scope="col" style="width:10%">Wrong</th><th scope="col" style="width:10%">Skipped</th><th scope="col" style="width:10%">Accuracy</th><th scope="col" style="width:10%">Time</th>
-      </tr></thead><tbody>
-      ${Object.entries(sections).map(([s, v]) => `<tr><th scope="row">${esc(s)}</th><td><strong>${round2(v.score)}</strong> / ${round2(v.max)}</td><td class="ok">${v.correct}</td><td class="bad">${v.wrong}</td><td>${v.skipped}</td><td>${v.correct + v.wrong ? Math.round((v.correct / (v.correct + v.wrong)) * 100) : 0}%</td><td>${fmtTime(v.time)}</td></tr>`).join("")}
-      </tbody>${Object.keys(sections).length > 1 ? `<tfoot><tr><th scope="row">Total</th><td><strong>${round2(T.score)}</strong> / ${round2(T.max)}</td><td class="ok"><strong>${T.correct}</strong></td><td class="bad"><strong>${T.wrong}</strong></td><td><strong>${T.skipped}</strong></td><td><strong>${Math.round(T.accuracy)}%</strong></td><td><strong>${fmtTime(T.time)}</strong></td></tr></tfoot>` : ""}</table></div>
-      ${all.length > 1 ? `<h3>Progress across attempts</h3><div class="bars">${all.map((a, i) => {
+      ${sectionsHtml(sections)}
+      ${all.length > 1 && !unmarked ? `<h3>Progress across attempts</h3><div class="bars">${all.map((a, i) => {
         const s = scoreAttempt(test, a).total;
         const h = s.max ? Math.max(4, (Math.max(0, s.score) / s.max) * 100) : 4;
         return `<a href="#/attempt/${a.id}" class="bar ${a.id === attempt.id ? "on" : ""}" aria-label="Attempt ${i + 1}: ${round2(s.score)}" title="Attempt ${i + 1}: ${round2(s.score)}"><div style="height:${h}%"></div><span>${i + 1}</span></a>`;
       }).join("")}</div>` : ""}
+      ${compareHtml(A)}
     </section>
-    <section class="card" style="flex:2 1 340px">
-      <h2>Focus on these topics</h2>
-      ${weak.length ? `<ul class="weak">${weak.map((t) => `<li><span>${esc(t.topic)}</span><span class="muted small">${t.correct} / ${t.total} right</span><div class="key-bar"><div style="width:${(t.correct / t.total) * 100}%"></div></div></li>`).join("")}</ul>` : `<p class="ok" style="margin:0">No weak topics in this attempt. Well done.</p>`}
-      <h3>Took the longest</h3>
-      <ul class="slow">${slowest.map(({ q, t }) => `<li><button class="link" data-jump="${q.id}">Q${q.idx}</button><span class="muted small">${esc(q.topic || q.section)}</span><span>${fmtTime(t)}</span></li>`).join("")}</ul>
-    </section>
+    ${topicsHtml(A)}
+    ${marksHtml(A)}
+    ${timeHtml(A)}
+    ${paceHtml(A)}
+    ${mapHtml(A)}
   </div>
 
-  <section class="card">
+  <section class="card" id="reviewCard">
     <div class="row between wrap" style="margin-bottom:12px">
       <h2 style="margin:0">Review questions</h2>
       <button class="btn ai-btn" id="explainAll">${icon("sparkle", 16)} Explain all wrong &amp; skipped</button>
@@ -118,20 +180,23 @@ export async function renderResults(view, attemptId) {
 
   const review = $("#review");
   let filter = "all";
+  let only = null; // ids picked from the analysis
   const drawReview = () => {
     const sec = $("#secFilter").value;
     const items = test.questions.filter((q) => {
       const r = attempt.responses[q.id] || {};
       const v = judge(q, r.answer);
+      if (only) return only.has(q.id);
       if (sec && q.section !== sec) return false;
       if (filter === "all") return true;
       if (filter === "marked") return r.marked;
       if (filter === "skipped") return v === "skipped";
       return v === filter;
     });
-    review.innerHTML = items.length ? items.map((q) => questionCard(test, attempt, q)).join("") : `<p class="muted">No questions in this filter.</p>`;
+    review.innerHTML = (only ? `<p class="small"><strong>Showing ${items.length} question${items.length === 1 ? "" : "s"} from the analysis.</strong> <button class="link" id="showAll">Show all</button></p>` : "") + (items.length ? items.map((q) => questionCard(test, attempt, q)).join("") : `<p class="muted">No questions in this filter.</p>`);
     typeset(review);
     bindCards();
+    if (only) $("#showAll").onclick = () => setFilter("all");
   };
 
   const bindCards = () => {
@@ -176,23 +241,54 @@ export async function renderResults(view, attemptId) {
     bindCards();
   };
 
-  $$("[data-f]").forEach((b) =>
-    (b.onclick = () => {
-      filter = b.dataset.f;
-      $$("[data-f]").forEach((x) => (x.classList.toggle("on", x === b), x.setAttribute("aria-pressed", x === b)));
-      drawReview();
-    })
-  );
-  $("#secFilter").onchange = drawReview;
+  const setFilter = (f, picked = null) => {
+    filter = f;
+    only = picked;
+    if (picked) $("#secFilter").value = "";
+    $$("[data-f]").forEach((x) => {
+      const on = !picked && x.dataset.f === f;
+      x.classList.toggle("on", on);
+      x.setAttribute("aria-pressed", on);
+    });
+    drawReview();
+  };
+  $$("[data-f]").forEach((b) => (b.onclick = () => setFilter(b.dataset.f)));
+  $("#secFilter").onchange = () => setFilter(filter);
   $$("[data-jump]").forEach((b) =>
     (b.onclick = () => {
-      filter = "all";
-      $$("[data-f]").forEach((x) => x.classList.toggle("on", x.dataset.f === "all"));
       $("#secFilter").value = "";
-      drawReview();
+      setFilter("all");
       $(`[data-card="${b.dataset.jump}"]`)?.scrollIntoView({ behavior: "smooth", block: "start" });
     })
   );
+  $$("[data-show]").forEach((b) =>
+    (b.onclick = () => {
+      setFilter("all", new Set(b.dataset.show.split(" ")));
+      $("#reviewCard").scrollIntoView({ behavior: "smooth", block: "start" });
+    })
+  );
+  $$("[data-block]").forEach((b) => {
+    const show = () => {
+      $("#blockNote").textContent = b.dataset.block;
+      $$("[data-block]").forEach((x) => x.classList.toggle("on", x === b));
+    };
+    b.onclick = b.onmouseenter = b.onfocus = show;
+  });
+  if ($("#practice"))
+    $("#practice").onclick = async () => {
+      $("#practice").disabled = true;
+      const id = await makePractice(test, redo);
+      toast("Practice test created.", "success");
+      location.hash = `#/test/${id}`;
+    };
+  if ($("#solveNow"))
+    $("#solveNow").onclick = async () => {
+      if (!aiReady()) return toast("The AI is not connected right now. Please try again later.", "error");
+      solveErrors.delete(test.id);
+      test.questions.forEach((q) => delete q.aiTried);
+      await db.put("tests", test);
+      renderResults(view, attemptId);
+    };
 
   $("#explainAll").onclick = async () => {
     if (!aiReady()) return toast("The AI is not connected right now. Please try again later.", "error");
@@ -224,6 +320,7 @@ export async function renderResults(view, attemptId) {
 
   $("#tricksBtn").onclick = () => openTricks(test, attempt, saveTest);
   drawReview();
+  if (autoSolve) solveMissing(view, test);
 }
 
 async function explain(test, attempt, questions, onWait) {

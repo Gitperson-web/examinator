@@ -6,6 +6,7 @@ import { parseQuestionsFromText, parseAnswerKeyText, subjectTypeFor } from "./lo
 import { $, $$, esc, rich, typeset, toast, modal, confirmBox, fmtTime, round2, scoreAttempt } from "./render.js";
 import { renderExam, leaveExamGuard } from "./exam.js";
 import { renderResults } from "./results.js";
+import { addQuestions, findGaps } from "./merge.js";
 import { icon } from "./icons.js";
 import { getTheme, setTheme, isDark } from "./theme.js";
 
@@ -57,7 +58,9 @@ async function renderDashboard() {
   const attempts = (await db.all("attempts")).filter((a) => a.submittedAt).sort((a, b) => b.submittedAt - a.submittedAt);
   const byTest = Object.fromEntries(tests.map((t) => [t.id, t]));
   const scored = attempts.filter((a) => byTest[a.testId]).map((a) => ({ a, t: byTest[a.testId], s: scoreAttempt(byTest[a.testId], a) }));
-  const avgAcc = scored.length ? scored.reduce((x, r) => x + r.s.total.accuracy, 0) / scored.length : 0;
+  const isMarked = (s) => s.total.correct + s.total.wrong > 0 || !s.total.nokey;
+  const graded = scored.filter((r) => isMarked(r.s)); // attempts with no answer key yet don't count as 0%
+  const avgAcc = graded.length ? graded.reduce((x, r) => x + r.s.total.accuracy, 0) / graded.length : 0;
   const inProgress = (await db.all("attempts")).filter((a) => !a.submittedAt && byTest[a.testId]);
 
   const pill = (s) => (s.total.score / s.total.max >= 0.6 ? "good" : s.total.score / s.total.max >= 0.35 ? "mid" : "low");
@@ -86,8 +89,8 @@ async function renderDashboard() {
   </section>
   ${scored.length ? `<section><h2>Recent results</h2><div class="list">${scored.slice(0, 8).map(({ a, t, s }) => `
       <a class="list-item" href="#/attempt/${a.id}">
-        <span><strong>${esc(t.title)}</strong><br><span class="muted small">${new Date(a.submittedAt).toLocaleString()} · ${Math.round(s.total.accuracy)}% accuracy</span></span>
-        <span class="score-pill ${pill(s)}">${round2(s.total.score)} / ${round2(s.total.max)}</span>
+        <span><strong>${esc(t.title)}</strong><br><span class="muted small">${new Date(a.submittedAt).toLocaleString()}${isMarked(s) ? ` · ${Math.round(s.total.accuracy)}% accuracy` : ""}</span></span>
+        ${isMarked(s) ? `<span class="score-pill ${pill(s)}">${round2(s.total.score)} / ${round2(s.total.max)}</span>` : `<span class="score-pill mid">Not marked</span>`}
       </a>`).join("")}</div></section>` : ""}`;
 
   $$("[data-del]").forEach((b) =>
@@ -276,38 +279,33 @@ async function createTestFromPdf(file, { parser, presetChoice, log }) {
     meta = results.find((r) => r.exam_name) || results.find((r) => r.exam_title) || results[0];
     meta.answer_key_in_document = results.some((r) => r.answer_key_in_document);
     // Parts overlap, so the same question can come back twice: keep the fuller copy.
-    const norm = (t) => String(t || "").toLowerCase().replace(/[^a-z0-9\u0900-\u097f]+/g, "").slice(0, 40);
-    const byKey = new Map();
-    for (const r of results)
-      for (const q of r.questions || []) {
-        const k = `${q.number}|${norm(q.text)}`;
-        const prev = byKey.get(k);
-        const score = (x) => (x.options?.length || 0) * 1000 + String(x.text).length + (x.answer ? 500 : 0);
-        if (!prev) byKey.set(k, q);
-        else {
-          const keep = score(q) > score(prev) ? q : prev;
-          if (!keep.answer && (q.answer || prev.answer)) keep.answer = q.answer || prev.answer;
-          byKey.set(k, keep);
+    for (const r of results) addQuestions(questions, r.questions || []);
+    // The AI can overlook questions: where numbers (or whole pages) are skipped, read those pages again.
+    const gaps = findGaps(questions, scanned).slice(0, 5);
+    if (gaps.length) {
+      let checked = 0;
+      let wait = 0;
+      const show = () => log(progressHtml(`Checking for missed questions… ${checked}/${gaps.length}`, wait));
+      show();
+      const found = await pool(gaps, 2, async ({ from, to }) => {
+        const onWait = (w) => ((wait = w), show());
+        const list = Array.from({ length: Math.min(4, to - from + 1) }, (_, k) => from + k);
+        try {
+          const r = scanned
+            ? await aiCall("/api/extractImage", { images: await Promise.all(list.map((p) => pageToDataUrl(doc, p, 1300))), pages: list, next: 0, totalPages, examHint }, onWait)
+            : await aiCall("/api/extract", { text: list.map((p) => `--- Page ${p} ---\n${pages[p - 1].join("\n")}`).join("\n"), partLabel: `pages ${from}-${to}`, totalPages, examHint }, onWait);
+          return r.questions || [];
+        } catch (err) {
+          console.warn("Could not re-read pages", from, to, err);
+          return [];
+        } finally {
+          checked++;
+          show();
         }
-      }
-    questions = [...byKey.values()];
-    // A question split between two parts can come back twice, once without its question text:
-    // same number and same options means the same question, so keep the copy with the longer text.
-    const optKey = (q) => {
-      const o = (q.options || []).map((x) => norm(x.text)).join("/");
-      return (q.options || []).length > 1 && o.length > 8 ? `${q.number}|${o}` : "";
-    };
-    const best = new Map();
-    for (const q of questions) {
-      const k = optKey(q);
-      const prev = k && best.get(k);
-      if (k && (!prev || String(q.text).trim().length > String(prev.text).trim().length)) best.set(k, q);
+      });
+      // Last gap first, so the earlier positions stay right.
+      for (let g = gaps.length - 1; g >= 0; g--) addQuestions(questions, found[g], gaps[g].after);
     }
-    for (const q of questions) {
-      const keep = best.get(optKey(q));
-      if (keep && keep !== q && !keep.answer && q.answer) keep.answer = q.answer;
-    }
-    questions = questions.filter((q) => !optKey(q) || best.get(optKey(q)) === q);
     // Papers that restart numbering in each section (1-25, 1-25 …): parts read separately can name the
     // same section differently, so give each numbering run the name most of its questions got.
     const runs = [];
@@ -319,6 +317,16 @@ async function createTestFromPdf(file, { parser, presetChoice, log }) {
         const name = Object.entries(count).sort((a, b) => b[1] - a[1])[0]?.[0] || `Section ${k + 1}`;
         run.forEach((q) => (q.section = name));
       });
+    // One numbering run: parts can call the same general-knowledge section by different names.
+    if (runs.length === 1) {
+      const isGk = (n) => /^(gk|gs|general (studies|awareness|knowledge))$/i.test(String(n || "").trim());
+      const count = {};
+      questions.forEach((q) => isGk(q.section) && (count[q.section] = (count[q.section] || 0) + 1));
+      const name = Object.entries(count).sort((a, b) => b[1] - a[1])[0]?.[0];
+      const general = questions.filter((q) => /^general$/i.test(String(q.section || "").trim()));
+      const mostlyGk = general.filter((q) => !["math", "reasoning", "english"].includes(q.subject_type)).length > general.length / 2;
+      if (name) questions.forEach((q) => (isGk(q.section) || (mostlyGk && general.includes(q))) && (q.section = name));
+    }
     // Parts are read separately, so an answer key printed at the end can't reach the questions above it.
     if (!scanned && questions.some((q) => !q.answer)) keyText = findKeyText(pages, meta.answer_key_in_document);
     // Photo-read papers: the key is usually on the last pages, which hold no questions.
@@ -501,25 +509,37 @@ export async function applyAnswerKeyText(test, text, onProgress, source = "manua
   return n;
 }
 
-export async function solveWithAi(test, onProgress, onlyMissing = true) {
+/** Solve questions with the AI. onBatch runs after each batch, so finished work can be saved even if a later one fails. */
+export async function solveWithAi(test, onProgress, onlyMissing = true, { onWait, onBatch } = {}) {
   const todo = test.questions.filter((q) => !onlyMissing || !q.answer);
   const batches = [];
   for (let i = 0; i < todo.length; i += 10) batches.push(todo.slice(i, i + 10));
   let done = 0;
+  let failed = null;
   await pool(batches, 2, async (b) => {
-    const res = await aiCall("/api/solve", { questions: b.map((q) => ({ ...brief(q), subject_type: q.subject_type, topic: q.topic, passage: q.passage, has_figure: q.has_figure })) });
-    for (const a of res.answers) {
-      const q = test.questions.find((x) => x.idx === a.index);
-      if (q && a.answer) {
-        q.answer = a.answer;
+    if (failed) return;
+    try {
+      const res = await aiCall("/api/solve", { questions: b.map((q) => ({ ...brief(q), subject_type: q.subject_type, topic: q.topic, passage: q.passage, has_figure: q.has_figure })) }, onWait);
+      for (const a of res.answers) {
+        const q = b.find((x) => x.idx === a.index);
+        const answer = String(a.answer || "").trim().replace(/^\(|[).]+$/g, "");
+        // For options, only accept a label the question really has.
+        const ok = q?.options?.length ? q.options.some((o) => o.label === answer.toUpperCase()) : /\d/.test(answer);
+        if (!q || !ok) continue;
+        q.answer = q.options?.length ? answer.toUpperCase() : answer;
         q.keyFrom = "ai";
-        q.aiConfidence = a.confidence;
+        q.aiConfidence = q.has_figure ? "low" : a.confidence; // the AI can't see the figure
       }
+      b.forEach((q) => (q.aiTried = true));
+      test.keySource = test.keySource || "ai";
+      done += b.length;
+      onProgress?.(done, todo.length);
+      await onBatch?.();
+    } catch (err) {
+      failed = err;
     }
-    done += b.length;
-    onProgress?.(done, todo.length);
   });
-  if (todo.length) test.keySource = test.keySource || "ai";
+  if (failed) throw failed;
 }
 
 // ---------- Original page viewer ----------
@@ -725,7 +745,7 @@ async function renderSetup(id) {
     const missing = test.questions.filter((q) => !q.answer).length;
     const onlyMissing = missing > 0;
     if (!(await confirmBox(onlyMissing ? `The AI will solve ${missing} question(s) that have no answer. AI answers are marked so you know they did not come from an official key.` : "Every question already has an answer. The AI will re-solve all of them and replace the current answers. Continue?", "Solve"))) return;
-    busy("AI is solving questions…", () => solveWithAi(test, (d, t) => (kProg.innerHTML = progressHtml(`AI is solving questions… ${d}/${t}`, 0)), onlyMissing));
+    busy("AI is solving questions…", () => solveWithAi(test, (d, t) => (kProg.innerHTML = progressHtml(`AI is solving questions… ${d}/${t}`, 0)), onlyMissing, { onBatch: save }));
   };
   $("#kEdit").onclick = () => {
     $$("details.sect").forEach((d) => (d.open = true));
@@ -735,7 +755,7 @@ async function renderSetup(id) {
   $("#start").onclick = async () => {
     if (open && !(await confirmBox("Discard the unfinished attempt and start again?", "Start fresh"))) return;
     if (open) await db.del("attempts", open.id);
-    if (keyCount === 0 && !(await confirmBox("This test has no answer key yet. You can still take it and add the key afterwards. Start now?", "Start"))) return;
+    if (keyCount === 0 && !(await confirmBox("This test has no answer key yet. You can still take it: when you submit, the AI works out the answers and marks your test. If you have the official key, add it for an exact score. Start now?", "Start"))) return;
     location.hash = `#/exam/${id}`;
   };
 }

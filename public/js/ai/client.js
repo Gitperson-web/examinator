@@ -39,12 +39,16 @@ async function ask({ tier = "smart", system, user, schema, effort = "medium", ma
       { role: "user", content: user },
     ],
   });
+  let drops = 0;
   for (let attempt = 0; attempt < 10; attempt++) {
     let res;
     try {
       res = await fetch(RELAY_URL + "/chat", { method: "POST", headers: { "content-type": "application/json" }, body });
     } catch {
-      throw new AiError("Could not reach the AI. Check your internet connection.");
+      // Phone networks drop now and then: retry after 2, 5, 10 and 20 seconds before giving up.
+      if (drops >= 4) throw new AiError("Could not reach the AI. Check your internet connection.");
+      await sleep([2, 5, 10, 20][drops++] * 1000);
+      continue;
     }
     const data = await res.json().catch(() => ({}));
     if (res.ok) {
@@ -93,7 +97,11 @@ export const tasks = {
     return ask({
       tier: "vision",
       system: P.EXTRACT_SYSTEM,
-      user: [{ type: "text", text: P.extractImagePrompt({ pages, next, totalPages, examHint }) }, ...images.map((url) => ({ type: "image_url", image_url: { url } }))],
+      user: [{ type: "text", text: P.extractImagePrompt({ pages, next, totalPages, examHint }) }, ...images.flatMap((url, i) => [
+        // Name each photo, so the AI can't mix up which page is which.
+        { type: "text", text: i < pages.length ? `Page ${pages[i]}:` : `Page ${next} (only to finish a question from page ${pages[pages.length - 1]}):` },
+        { type: "image_url", image_url: { url } },
+      ])],
       schema: S.extractSchema,
       effort: "low",
       maxTokens: 12000,
